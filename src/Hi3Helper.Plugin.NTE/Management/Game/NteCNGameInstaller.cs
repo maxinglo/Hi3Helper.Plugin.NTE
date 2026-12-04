@@ -2,6 +2,7 @@ using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Management;
 using Hi3Helper.Plugin.Core.Utility;
 using Hi3Helper.Plugin.NTE.Management.Config;
+using Nte.Login;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
@@ -37,7 +38,6 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
     private NtePatchList _releasePatches = new();
     private NtePreloadPlan? _preloadPlan;
     private readonly NteFileVerificationCache _verificationCache = new();
-    internal int VerificationHashReads => _verificationCache.HashReads;
     internal TimeSpan MetadataRequestTimeout { get; set; } = NteLauncherResourceClient.MetadataTimeout;
     internal Action<long, long> ReportPerFileProgress { get; set; } = SharedStaticV1Ext.InvokePerFileProgress;
 
@@ -51,7 +51,7 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
     {
         GameManager.GetApiGameVersion(out GameVersion api);
         if (_cachedResList == null || api != GameVersion.Empty && _cachedResList.Version != api.ToString())
-            if (await InitAsync(token).ConfigureAwait(false) != 0)
+            if (await InitGameResourcesAsync(token).ConfigureAwait(false) != 0)
                 throw new InvalidOperationException("Cannot resolve the official resource manifest.");
     }
 
@@ -72,7 +72,11 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
     /// 2. 下载并解密 ResList.bin.zip
     /// 3. 解析资源清单
     /// </summary>
-    protected override async Task<int> InitAsync(CancellationToken token)
+    protected override Task<int> InitAsync(CancellationToken token) =>
+        ((NteGameManager)GameManager).TryGetLauncherOnlyPath(out _)
+            ? Task.FromResult(0) : InitGameResourcesAsync(token);
+
+    private async Task<int> InitGameResourcesAsync(CancellationToken token)
     {
         _cachedResList = null;
         _preloadPlan = null;
@@ -165,6 +169,10 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
     {
         if (gameInstallerKind == GameInstallerKind.Preload)
             return await GetPreloadSizeAsync(false, token).ConfigureAwait(false);
+        NteGameManager manager = (NteGameManager)GameManager;
+        if (manager.TryGetLauncherOnlyPath(out string? launcherOnlyPath))
+            return await new NteOfficialLauncherInstaller(_downloadHttpClient)
+                .GetRemainingSizeAsync(launcherOnlyPath, manager.Region, token).ConfigureAwait(false);
         await EnsureActiveManifestAsync(token).ConfigureAwait(false);
 
         if (_cachedResList == null)
@@ -180,7 +188,7 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
                 return _cachedResList.GetTotalExtractedSize();
 
             return await Task.Factory.StartNew(() => CalculateTotalBytes(BuildUpdateTasks(
-                        BuildDownloadTasks(_cachedResList, gamePath, false, false, token), gamePath,
+                        BuildDownloadTasks(_cachedResList, gamePath, token), gamePath,
                         ((NteGameManager)GameManager).AppId, token)), token, TaskCreationOptions.LongRunning,
                     TaskScheduler.Default)
                 .ConfigureAwait(false);
@@ -197,6 +205,7 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
     {
         if (gameInstallerKind == GameInstallerKind.Preload)
             return await GetPreloadSizeAsync(true, token).ConfigureAwait(false);
+        if (((NteGameManager)GameManager).TryGetLauncherOnlyPath(out _)) return 0L;
         await EnsureActiveManifestAsync(token).ConfigureAwait(false);
 
         if (_cachedResList == null)
@@ -206,21 +215,16 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         if (string.IsNullOrEmpty(gamePath))
             return 0L;
 
-        bool onlyMissing = gameInstallerKind == GameInstallerKind.Update;
-
         return await Task.Factory.StartNew(() =>
         {
             if (gameInstallerKind == GameInstallerKind.Update)
             {
-                var plan = BuildUpdateTasks(BuildDownloadTasks(_cachedResList, gamePath, false, false, token),
+                var plan = BuildUpdateTasks(BuildDownloadTasks(_cachedResList, gamePath, token),
                     gamePath, ((NteGameManager)GameManager).AppId, token);
                 return plan.Sum(task => NteDownloadSpace.Capture(task).ResumableBytes);
             }
 
-            List<DownloadTask> tasks =
-                BuildDownloadTasks(_cachedResList, gamePath, onlyMissing, false, token, _installedResList);
-            return CalculateDownloadedBytes(tasks,
-                includeCompletedFiles: gameInstallerKind == GameInstallerKind.Install);
+            return CalculateDownloadedBytes(BuildDownloadTasks(_cachedResList, gamePath, token));
         }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
     }
 
@@ -232,8 +236,10 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         InstallProgressStateDelegate? progressStateDelegate,
         CancellationToken token)
     {
+        if (await TryInstallMainlandLauncherAsync(progressDelegate, progressStateDelegate, token).ConfigureAwait(false))
+            return;
         if (_cachedResList == null)
-            await InitAsync(token).ConfigureAwait(false);
+            await InitGameResourcesAsync(token).ConfigureAwait(false);
 
         await RunInstallAsync(progressDelegate, progressStateDelegate, GameInstallerKind.Install, token)
             .ConfigureAwait(false);
@@ -247,12 +253,14 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         InstallProgressStateDelegate? progressStateDelegate,
         CancellationToken token)
     {
+        if (await TryInstallMainlandLauncherAsync(progressDelegate, progressStateDelegate, token).ConfigureAwait(false))
+            return;
         progressStateDelegate?.Invoke(InstallProgressState.Preparing);
         InstallProgress preparing = new();
         progressDelegate?.Invoke(in preparing);
         SharedStatic.InstanceLogger.LogInformation(
             "[NTE Update] Refreshing release metadata before building the update plan.");
-        if (await InitAsync(token).ConfigureAwait(false) != 0)
+        if (await InitGameResourcesAsync(token).ConfigureAwait(false) != 0)
             throw new InvalidOperationException("Cannot refresh the official game release before updating.");
 
         await RunInstallAsync(progressDelegate, progressStateDelegate, GameInstallerKind.Update, token)
@@ -281,8 +289,17 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         if (string.IsNullOrEmpty(installPath))
             return;
 
+        NteGameManager active = (NteGameManager)GameManager;
         NteSharedInstallationState? shared = NteSharedInstallation.Load(installPath);
-        using FileStream? sharedOperation = shared != null ? NteGameOperation.Acquire(installPath) : null;
+        using FileStream? sharedOperation = shared != null || !active.Region.IsOverseas
+            ? NteGameOperation.Acquire(installPath) : null;
+        if (!active.Region.IsOverseas &&
+            NteOfficialLauncherInstaller.IsReady(installPath, NteConfigProvider.CN,
+                NteRegionDefinition.CN.LauncherDirectoryFor(installPath)) &&
+            NteOfficialLauncherInstaller.IsReady(installPath, NteConfigProvider.Bilibili,
+                NteRegionDefinition.Bilibili.LauncherDirectoryFor(installPath)))
+            throw new IOException("The mainland and Bilibili profiles share this game directory. Uninstalling the entire directory would remove both.");
+
         if (shared != null)
         {
             NteSharedInstallation.EnsureGamesClosed(installPath);
