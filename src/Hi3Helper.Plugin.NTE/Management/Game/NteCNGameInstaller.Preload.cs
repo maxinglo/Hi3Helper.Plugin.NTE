@@ -175,8 +175,13 @@ internal partial class NteGameInstaller
             }
 
             string? appliedMd5 = installed.Exists ? context.AppliedMd5(installed) : null;
-            if (appliedMd5 != null && installed.Length == target.TotalSize &&
-                appliedMd5.Equals(target.ExpectedMd5, StringComparison.OrdinalIgnoreCase)) continue;
+            if (installed.Exists && installed.Length == target.TotalSize)
+            {
+                // 兼容旧版暂停前已经替换的大包。旧清单大小不同且现有文件已达到目标大小时，恢复更新直接复用。
+                bool completedBeforeResumeRecords = appliedMd5 == null && old != null && old.TotalSize != target.TotalSize;
+                if (completedBeforeResumeRecords ||
+                    string.Equals(appliedMd5, target.ExpectedMd5, StringComparison.OrdinalIgnoreCase)) continue;
+            }
             if (old != null && (!installed.Exists || installed.Length != old.TotalSize)) old = null;
             NteDownloadSpace actual = NteDownloadSpace.Capture(target);
             var cachedPartial = NteDownloadSpace.Capture(NteUpdateContext.CacheTask(

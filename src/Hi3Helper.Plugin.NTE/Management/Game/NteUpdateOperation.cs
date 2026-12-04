@@ -35,13 +35,14 @@ internal sealed class NteUpdateContext(string root, string appId)
         return NteGameInstaller.ResolveResourcePath(root, $".collapse-nte/update/{appId}/{key}");
     }
 
-    // Record a size-preserving replacement before publishing it so a restart cannot patch the new file as the old one.
+    // Record each replacement before publishing it so a restart can resume before the manifest is committed.
     internal void RecordReplacement(NteGameInstaller.DownloadTask target, string temporary)
     {
         string path = AppliedPath(target.OutputPath);
-        if (!NteGameInstaller.HasExpectedSize(target.OutputPath, target.TotalSize) && !File.Exists(path)) return;
         long written = File.GetLastWriteTimeUtc(temporary).Ticks;
-        string record = written == File.GetLastWriteTimeUtc(target.OutputPath).Ticks
+        bool sameSizeAndTime = NteGameInstaller.HasExpectedSize(target.OutputPath, target.TotalSize) &&
+                               written == File.GetLastWriteTimeUtc(target.OutputPath).Ticks;
+        string record = sameSizeAndTime
             ? string.Empty
             : FormattableString.Invariant($"{target.ExpectedMd5}:{target.TotalSize}:{written}");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
