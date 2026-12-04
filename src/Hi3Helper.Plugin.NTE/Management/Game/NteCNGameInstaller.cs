@@ -38,7 +38,6 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
     private NtePatchList _releasePatches = new();
     private NtePreloadPlan? _preloadPlan;
     private readonly NteFileVerificationCache _verificationCache = new();
-    internal int VerificationHashReads => _verificationCache.HashReads;
     internal TimeSpan MetadataRequestTimeout { get; set; } = NteLauncherResourceClient.MetadataTimeout;
     internal Action<long, long> ReportPerFileProgress { get; set; } = SharedStaticV1Ext.InvokePerFileProgress;
 
@@ -189,7 +188,7 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
                 return _cachedResList.GetTotalExtractedSize();
 
             return await Task.Factory.StartNew(() => CalculateTotalBytes(BuildUpdateTasks(
-                        BuildDownloadTasks(_cachedResList, gamePath, false, false, token), gamePath,
+                        BuildDownloadTasks(_cachedResList, gamePath, token), gamePath,
                         ((NteGameManager)GameManager).AppId, token)), token, TaskCreationOptions.LongRunning,
                     TaskScheduler.Default)
                 .ConfigureAwait(false);
@@ -216,21 +215,16 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         if (string.IsNullOrEmpty(gamePath))
             return 0L;
 
-        bool onlyMissing = gameInstallerKind == GameInstallerKind.Update;
-
         return await Task.Factory.StartNew(() =>
         {
             if (gameInstallerKind == GameInstallerKind.Update)
             {
-                var plan = BuildUpdateTasks(BuildDownloadTasks(_cachedResList, gamePath, false, false, token),
+                var plan = BuildUpdateTasks(BuildDownloadTasks(_cachedResList, gamePath, token),
                     gamePath, ((NteGameManager)GameManager).AppId, token);
                 return plan.Sum(task => NteDownloadSpace.Capture(task).ResumableBytes);
             }
 
-            List<DownloadTask> tasks =
-                BuildDownloadTasks(_cachedResList, gamePath, onlyMissing, false, token, _installedResList);
-            return CalculateDownloadedBytes(tasks,
-                includeCompletedFiles: gameInstallerKind == GameInstallerKind.Install);
+            return CalculateDownloadedBytes(BuildDownloadTasks(_cachedResList, gamePath, token));
         }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
     }
 

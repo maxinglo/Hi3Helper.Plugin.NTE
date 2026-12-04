@@ -442,7 +442,7 @@ internal partial class NteGameInstaller
         => Task.Run(() => CompleteDownloadedFile(temporaryPath, outputPath, expectedSize, expectedMd5, token), token);
 
     internal static void CompleteDownloadedFile(string temporaryPath, string outputPath, long expectedSize,
-        string? expectedMd5, CancellationToken token)
+        string? expectedMd5, CancellationToken token, Action? beforeReplace = null)
     {
         token.ThrowIfCancellationRequested();
         if (expectedSize >= 0 && new FileInfo(temporaryPath).Length != expectedSize)
@@ -470,9 +470,24 @@ internal partial class NteGameInstaller
             }
         }
         token.ThrowIfCancellationRequested();
-        NteSharedInstallation.PreserveReferencedVersion(outputPath, token);
+        NteSharedInstallation.PreserveReferencedVersion(outputPath, token, verifyContents: expectedMd5 != null);
+        beforeReplace?.Invoke();
         File.Move(temporaryPath, outputPath, overwrite: true);
         File.Delete(temporaryPath + ".identity");
+    }
+
+    // 常规安装、预下载和更新只核对游戏包的字节数，避免为校验重读数十 GB 的包。
+    internal static bool HasExpectedSize(string path, long size)
+    {
+        try
+        {
+            FileInfo info = new(path);
+            return info.Exists && info.Length == size;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     internal static void PrepareTemporaryFile(string path, string identity, long size)
