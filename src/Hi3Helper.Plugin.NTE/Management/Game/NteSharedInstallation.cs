@@ -221,7 +221,7 @@ internal static class NteSharedInstallation
         Save(root, state);
     }
 
-    internal static void PreserveReferencedVersion(string outputPath, CancellationToken token)
+    internal static void PreserveReferencedVersion(string outputPath, CancellationToken token, bool verifyContents)
     {
         if (!File.Exists(outputPath)) return;
         string? root = Path.GetDirectoryName(Path.GetFullPath(outputPath));
@@ -230,20 +230,31 @@ internal static class NteSharedInstallation
         string relative = Path.GetRelativePath(root, outputPath).Replace('\\', '/');
         if (!relative.StartsWith("Client/", StringComparison.OrdinalIgnoreCase)) return;
         NteSharedInstallationState state = Load(root)!;
+        NteSwitchResource? active = null;
+        if (!verifyContents && state.Profiles.TryGetValue(state.ActiveAppId, out NteSharedProfile? activeProfile))
+            NteRegionSwitchManifest.Read(Encoding.UTF8.GetBytes(activeProfile.ManifestXml))
+                .TryGetValue(relative, out active);
+
+        bool Matches(string path, NteSwitchResource resource) => verifyContents
+            ? NteRegionSwitchTransaction.MatchesAsync(path, resource.Size, resource.Md5, token).GetAwaiter().GetResult()
+            : NteGameInstaller.HasExpectedSize(path, resource.Size);
+
         foreach (var profile in state.Profiles.Where(pair => pair.Key != state.ActiveAppId))
         {
             var files = NteRegionSwitchManifest.Read(Encoding.UTF8.GetBytes(profile.Value.ManifestXml));
             if (!files.TryGetValue(relative, out NteSwitchResource? required)) continue;
+            if (!verifyContents && (active == null || active.Size != required.Size ||
+                                    !active.Md5.Equals(required.Md5, StringComparison.OrdinalIgnoreCase))) continue;
             if (!MatchesStamp(root, relative, required.Size, required.Md5, state) &&
-                !NteRegionSwitchTransaction.MatchesAsync(outputPath, required.Size, required.Md5, token).GetAwaiter().GetResult()) continue;
+                !Matches(outputPath, required)) continue;
             string cached = ObjectPath(root, relative, required.Md5, required.Size);
-            if (NteRegionSwitchTransaction.MatchesAsync(cached, required.Size, required.Md5, token).GetAwaiter().GetResult()) continue;
+            if (Matches(cached, required)) continue;
             System.IO.Directory.CreateDirectory(Path.GetDirectoryName(cached)!);
             string temporary = cached + ".preserve.tmp";
             try
             {
                 File.Copy(outputPath, temporary, true);
-                if (!NteRegionSwitchTransaction.MatchesAsync(temporary, required.Size, required.Md5, token).GetAwaiter().GetResult())
+                if (!Matches(temporary, required))
                     throw new IOException("The shared file changed while preserving the other region's version.");
                 File.Move(temporary, cached, true);
             }
