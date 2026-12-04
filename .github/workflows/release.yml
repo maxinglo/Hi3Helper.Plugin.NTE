@@ -11,7 +11,7 @@ on:
         description: NativeAOT publish profile
         required: true
         type: choice
-        default: ReleasePublish-O1
+        default: ReleaseNoReflectionPublish-O2
         options:
           - ReleasePublish-O1
           - ReleasePublish-O2
