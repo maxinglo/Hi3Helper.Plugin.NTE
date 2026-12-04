@@ -52,7 +52,7 @@ internal partial class NteGameInstaller
             foreach (DownloadTask task in tasks)
             {
                 token.ThrowIfCancellationRequested();
-                bytes += IsFileAlreadyValid(task, true, token, _verificationCache)
+                bytes += HasExpectedSize(task.OutputPath, task.TotalSize)
                     ? task.TotalSize
                     : NteDownloadSpace.Capture(task).ResumableBytes;
             }
@@ -82,10 +82,10 @@ internal partial class NteGameInstaller
     internal static List<DownloadTask> BuildPreloadTasks(NtePreloadPlan plan, NteResListParser current,
         string gameRoot, string appId, CancellationToken token)
     {
-        Dictionary<string, DownloadTask> previous = BuildDownloadTasks(current, gameRoot, false, false, token)
+        Dictionary<string, DownloadTask> previous = BuildDownloadTasks(current, gameRoot, token)
             .ToDictionary(t => t.OutputPath, StringComparer.OrdinalIgnoreCase);
         Dictionary<string, DownloadTask> result = new(StringComparer.OrdinalIgnoreCase);
-        foreach (DownloadTask target in BuildDownloadTasks(plan.Manifest, gameRoot, false, false, token))
+        foreach (DownloadTask target in BuildDownloadTasks(plan.Manifest, gameRoot, token))
         {
             token.ThrowIfCancellationRequested();
             previous.TryGetValue(target.OutputPath, out DownloadTask? old);
@@ -109,7 +109,7 @@ internal partial class NteGameInstaller
         return [.. result.Values];
     }
 
-    private List<DownloadTask> FindMissingPreloadTasks(List<DownloadTask> tasks, CancellationToken token,
+    private static List<DownloadTask> FindMissingResourceTasks(List<DownloadTask> tasks, CancellationToken token,
         InstallProgressDelegate? report, Action<long, long> fileProgress)
     {
         List<DownloadTask> missing = [];
@@ -118,8 +118,9 @@ internal partial class NteGameInstaller
         foreach (DownloadTask task in tasks)
         {
             token.ThrowIfCancellationRequested();
-            if (!IsFileAlreadyValid(task, true, token, _verificationCache, done => fileProgress(done, task.TotalSize)))
+            if (!HasExpectedSize(task.OutputPath, task.TotalSize))
                 missing.Add(task);
+            fileProgress(task.TotalSize, task.TotalSize);
             progress.DownloadedCount++;
             progress.DownloadedBytes += task.TotalSize;
             report?.Invoke(in progress);
@@ -140,12 +141,12 @@ internal partial class NteGameInstaller
         long started = Environment.TickCount64, lastLog = started;
         int examined = 0;
         SharedStatic.InstanceLogger.LogInformation(
-            "[NTE Update Plan] Comparing {Files} entries using metadata only; source checksums are deferred until before delta download.",
+            "[NTE Update Plan] Comparing {Files} entries using manifest identities and file sizes.",
             targets.Count);
-        NteUpdateContext context = new(gameRoot, appId, _verificationCache);
+        NteUpdateContext context = new(gameRoot, appId);
         Dictionary<string, DownloadTask> previous = _installedResList == null
             ? []
-            : BuildDownloadTasks(_installedResList, gameRoot, false, false, token)
+            : BuildDownloadTasks(_installedResList, gameRoot, token)
                 .ToDictionary(t => t.OutputPath, StringComparer.OrdinalIgnoreCase);
         List<DownloadTask> result = [];
         List<NteUpdateOperation> operations = [];
@@ -166,19 +167,22 @@ internal partial class NteGameInstaller
             FileInfo installed = new(target.OutputPath);
             bool unchanged = old != null && old.TotalSize == target.TotalSize &&
                              old.ExpectedMd5.Equals(target.ExpectedMd5, StringComparison.OrdinalIgnoreCase);
-            if (installed.Exists && installed.Length == target.TotalSize &&
-                (unchanged ||
-                 _verificationCache.KnownValidity(target.OutputPath, target.TotalSize, target.ExpectedMd5) ==
-                 true)) continue;
+            if (unchanged && installed.Exists && installed.Length == target.TotalSize) continue;
             if (!NtePatchList.IsMd5(target.ExpectedMd5))
             {
                 result.Add(target);
                 continue;
             }
 
-            if (old != null && (!installed.Exists || installed.Length != old.TotalSize ||
-                                _verificationCache.KnownValidity(target.OutputPath, old.TotalSize, old.ExpectedMd5) ==
-                                false)) old = null;
+            string? appliedMd5 = installed.Exists ? context.AppliedMd5(installed) : null;
+            if (installed.Exists && installed.Length == target.TotalSize)
+            {
+                // 兼容旧版暂停前已经替换的大包。旧清单大小不同且现有文件已达到目标大小时，恢复更新直接复用。
+                bool completedBeforeResumeRecords = appliedMd5 == null && old != null && old.TotalSize != target.TotalSize;
+                if (completedBeforeResumeRecords ||
+                    string.Equals(appliedMd5, target.ExpectedMd5, StringComparison.OrdinalIgnoreCase)) continue;
+            }
+            if (old != null && (!installed.Exists || installed.Length != old.TotalSize)) old = null;
             NteDownloadSpace actual = NteDownloadSpace.Capture(target);
             var cachedPartial = NteDownloadSpace.Capture(NteUpdateContext.CacheTask(
                 context.PathFor(target.ExpectedMd5, target.TotalSize), target.ExpectedMd5, target.TotalSize));
@@ -186,11 +190,7 @@ internal partial class NteGameInstaller
             NtePatchRoute? route = _releasePatches.FindRoute(target, old,
                 (md5, size) => context.Cached(md5, size, token), resource => context.Remaining(resource, token),
                 (md5, size) => installed.Exists && installed.Length == size &&
-                               (_verificationCache.KnownValidity(target.OutputPath, size, md5) ??
-                                (old != null
-                                    ? old.TotalSize == size &&
-                                      old.ExpectedMd5.Equals(md5, StringComparison.OrdinalIgnoreCase)
-                                    : !target.ExpectedMd5.Equals(md5, StringComparison.OrdinalIgnoreCase))));
+                               string.Equals(appliedMd5 ?? old?.ExpectedMd5, md5, StringComparison.OrdinalIgnoreCase));
             if (route != null && route.NetworkBytes >= fullRemaining && route.Steps.Count != 0) route = null;
             NteUpdateOperation operation = new(target, context, route);
             operations.Add(operation);
@@ -204,13 +204,17 @@ internal partial class NteGameInstaller
         return result;
     }
 
-    private void RestorePreloadedFiles(List<DownloadTask> targets, string gameRoot, string appId,
+    private void RestorePreloadedFiles(List<DownloadTask> targets, string gameRoot, string appId, bool verifyContents,
         CancellationToken token,
         InstallProgressDelegate? report, Action<long, long> fileProgress)
     {
+        bool Matches(string path, long size, string md5) => verifyContents
+            ? _verificationCache.Verify(path, size, md5, token, done => fileProgress(done, size))
+            : HasExpectedSize(path, size);
+
         Dictionary<string, DownloadTask> previous = _installedResList == null
             ? []
-            : BuildDownloadTasks(_installedResList, gameRoot, false, false, token)
+            : BuildDownloadTasks(_installedResList, gameRoot, token)
                 .ToDictionary(t => t.OutputPath, StringComparer.OrdinalIgnoreCase);
         InstallProgress progress = new() { TotalCountToDownload = targets.Count };
         foreach (DownloadTask target in targets)
@@ -224,14 +228,13 @@ internal partial class NteGameInstaller
                 old.ExpectedMd5.Equals(target.ExpectedMd5, StringComparison.OrdinalIgnoreCase)) continue;
             string cached = NtePreloadCache.PathFor(gameRoot, appId, target.ExpectedMd5, target.TotalSize);
             string temporary = target.OutputPath + ".tmp";
-            if (_verificationCache.Verify(cached, target.TotalSize, target.ExpectedMd5, token,
-                    done => fileProgress(done, target.TotalSize)))
+            string? checksum = verifyContents ? target.ExpectedMd5 : null;
+            if (Matches(cached, target.TotalSize, target.ExpectedMd5))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(temporary)!);
                 PrepareTemporaryFile(temporary, target.ExpectedMd5, target.TotalSize);
                 File.Move(cached, temporary, overwrite: true);
-                CompleteDownloadedFile(temporary, target.OutputPath, target.TotalSize, target.ExpectedMd5, token);
-                _verificationCache.RememberVerified(target.OutputPath, target.TotalSize, target.ExpectedMd5);
+                CompleteDownloadedFile(temporary, target.OutputPath, target.TotalSize, checksum, token);
                 continue;
             }
 
@@ -251,10 +254,8 @@ internal partial class NteGameInstaller
             bool started = false, completed = false;
             try
             {
-                if (!_verificationCache.Verify(patchPath, patch.Resource.Filesize, patch.Resource.Md5, token,
-                        done => fileProgress(done, patch.Resource.Filesize)) ||
-                    !_verificationCache.Verify(target.OutputPath, patch.OldSize, patch.OldMd5, token,
-                        done => fileProgress(done, patch.OldSize))) continue;
+                if (!Matches(patchPath, patch.Resource.Filesize, patch.Resource.Md5) ||
+                    !Matches(target.OutputPath, patch.OldSize, patch.OldMd5)) continue;
                 DriveInfo drive = new(Path.GetPathRoot(Path.GetFullPath(gameRoot))!);
                 if (drive.AvailableFreeSpace < checked(target.TotalSize + NteDownloadScheduler.ReserveBytes))
                     throw new IOException("Insufficient free space to safely apply the preloaded patch.");
@@ -262,8 +263,7 @@ internal partial class NteGameInstaller
                 PrepareTemporaryFile(temporary, target.ExpectedMd5, target.TotalSize);
                 started = true;
                 NteHdiffPatch.Apply(target.OutputPath, patchPath, temporary, target.TotalSize, token, fileProgress);
-                CompleteDownloadedFile(temporary, target.OutputPath, target.TotalSize, target.ExpectedMd5, token);
-                _verificationCache.RememberVerified(target.OutputPath, target.TotalSize, target.ExpectedMd5);
+                CompleteDownloadedFile(temporary, target.OutputPath, target.TotalSize, checksum, token);
                 completed = true;
                 File.Delete(patchPath);
             }
