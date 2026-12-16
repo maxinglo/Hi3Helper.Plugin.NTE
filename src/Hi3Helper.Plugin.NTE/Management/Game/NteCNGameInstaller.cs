@@ -157,8 +157,11 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         return 0;
     }
 
+    // 更新下载量只统计传输字节，磁盘预检单独按调度器的峰值和安全余量计算。
+    internal const GameInstallerKind UpdateDiskSpace = GameInstallerKind.Update | (GameInstallerKind)0x40000000;
+
     /// <summary>
-    /// 获取游戏安装所需的总大小。
+    /// 获取下载总量或更新所需的额外磁盘空间。
     /// </summary>
     protected override async Task<long> GetGameSizeAsyncInner(GameInstallerKind gameInstallerKind,
         CancellationToken token)
@@ -173,17 +176,21 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         if (gameInstallerKind == GameInstallerKind.Install)
             return _cachedResList.GetTotalExtractedSize();
 
-        if (gameInstallerKind == GameInstallerKind.Update)
+        if (gameInstallerKind is GameInstallerKind.Update or UpdateDiskSpace)
         {
             GameManager.GetGamePath(out string? gamePath);
             if (string.IsNullOrEmpty(gamePath))
                 return _cachedResList.GetTotalExtractedSize();
 
-            return await Task.Factory.StartNew(() => CalculateTotalBytes(BuildUpdateTasks(
-                        BuildDownloadTasks(_cachedResList, gamePath, false, false, token), gamePath,
-                        ((NteGameManager)GameManager).AppId, token)), token, TaskCreationOptions.LongRunning,
-                    TaskScheduler.Default)
-                .ConfigureAwait(false);
+            return await Task.Factory.StartNew(() =>
+            {
+                var plan = BuildUpdateTasks(BuildDownloadTasks(_cachedResList, gamePath, false, false, token),
+                    gamePath, ((NteGameManager)GameManager).AppId, token);
+                return gameInstallerKind == UpdateDiskSpace
+                    ? NteDownloadSpace.RequiredFreeBytes(plan.Select(NteDownloadSpace.Capture),
+                        NteDownloadScheduler.ReserveBytes)
+                    : CalculateTotalBytes(plan);
+            }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
         }
 
         return 0L;
