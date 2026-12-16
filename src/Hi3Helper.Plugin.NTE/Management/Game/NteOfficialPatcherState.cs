@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Diagnostics;
@@ -30,41 +31,72 @@ internal static class NteOfficialPatcherState
         return doc;
     }
 
+    // 预下载、正式更新和完整性修复按目标版本的分组选择资源，不固定组名，也不复制旧组的文件清单。
     internal static byte[] SelectInstalledBaseVersions(byte[] remoteManifest, string? gameRoot,
-        NteRegionConfig? region = null)
+        NteRegionConfig? region = null, string? releaseXml = null, string? installedManifest = null)
     {
         XmlDocument remote = ParseXml(Encoding.UTF8.GetString(remoteManifest));
         XmlElement root = remote.DocumentElement ?? throw new InvalidDataException("Missing resource manifest.");
         if (root.Name != "ResList") throw new InvalidDataException("Invalid remote resource manifest.");
-        foreach (XmlNode node in root.SelectNodes("BaseVersion")!) root.RemoveChild(node);
-        region ??= NteConfigProvider.CN;
-        if (gameRoot != null)
+
+        HashSet<string> tags = new(StringComparer.OrdinalIgnoreCase);
+        if (releaseXml != null)
         {
-            foreach (string localPath in region.PatcherDirectoriesFor(gameRoot)
-                         .Select(directory => Path.Combine(gameRoot, directory, "ResList.xml"))
-                         .Append(NteInstalledManifest.PathFor(gameRoot, region)))
+            XmlDocument release = ParseXml(releaseXml);
+            // The SDK spells this element BaseVerson in the release configuration.
+            foreach (XmlElement entry in release.SelectNodes("/config/BaseVerson/Res | /config/BaseVersion/Res")!)
             {
-                if (!File.Exists(localPath)) continue;
-                try
-                {
-                    XmlDocument installed = ParseXml(Encoding.UTF8.GetString(
-                        NteResListDecryptor.Decrypt(File.ReadAllBytes(localPath), region.AppId)));
-                    if (installed.DocumentElement?.Name != "ResList")
-                        throw new InvalidDataException("Invalid installed manifest.");
-                    foreach (XmlNode node in installed.DocumentElement.SelectNodes("BaseVersion")!)
-                        root.AppendChild(remote.ImportNode(node, true));
-                    break;
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or XmlException
-                                               or CryptographicException)
-                {
-                    SharedStatic.InstanceLogger.LogWarning(ex,
-                        "[NTE Update] Cannot read optional resources from installed manifest; trying the next metadata record.");
-                }
+                string tag = entry.GetAttribute("Tag").Trim();
+                if (tag.Length == 0) tag = entry.GetAttribute("tag").Trim();
+                if (tag.Length > 0) tags.Add(tag);
             }
         }
 
+        if (tags.Count == 0)
+        {
+            if (installedManifest != null) AddInstalledTags(ParseXml(installedManifest), tags);
+            else if (gameRoot != null) ReadInstalledTags(gameRoot, region ?? NteConfigProvider.CN, tags);
+        }
+
+        foreach (XmlElement group in root.SelectNodes("BaseVersion")!)
+            if (!tags.Contains(group.GetAttribute("tag").Trim()))
+                root.RemoveChild(group);
+
         return Encoding.UTF8.GetBytes(remote.OuterXml);
+    }
+
+    private static void AddInstalledTags(XmlDocument installed, HashSet<string> tags)
+    {
+        if (installed.DocumentElement?.Name != "ResList")
+            throw new InvalidDataException("Invalid installed manifest.");
+        foreach (XmlElement node in installed.DocumentElement.SelectNodes("BaseVersion")!)
+        {
+            string tag = node.GetAttribute("tag").Trim();
+            if (tag.Length > 0) tags.Add(tag);
+        }
+    }
+
+    private static void ReadInstalledTags(string gameRoot, NteRegionConfig region, HashSet<string> tags)
+    {
+        foreach (string localPath in region.PatcherDirectoriesFor(gameRoot)
+                     .Select(directory => Path.Combine(gameRoot, directory, "ResList.xml"))
+                     .Append(NteInstalledManifest.PathFor(gameRoot, region)))
+        {
+            if (!File.Exists(localPath)) continue;
+            try
+            {
+                XmlDocument installed = ParseXml(Encoding.UTF8.GetString(
+                    NteResListDecryptor.Decrypt(File.ReadAllBytes(localPath), region.AppId)));
+                AddInstalledTags(installed, tags);
+                if (tags.Count > 0) return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or XmlException
+                                           or CryptographicException)
+            {
+                SharedStatic.InstanceLogger.LogWarning(ex,
+                    "[NTE Update] Cannot read optional resources from installed manifest; trying the next metadata record.");
+            }
+        }
     }
 
     internal static byte[] EncodeRemoteConfiguration(string xml)

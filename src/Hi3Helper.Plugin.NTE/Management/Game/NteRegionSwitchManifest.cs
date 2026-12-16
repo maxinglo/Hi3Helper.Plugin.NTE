@@ -3,8 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
-using System.Xml;
 
 namespace Hi3Helper.Plugin.NTE.Management.Game;
 
@@ -13,16 +11,9 @@ internal sealed record NteSwitchResource(string Path, long Size, string Md5,
 
 internal static class NteRegionSwitchManifest
 {
-    internal static byte[] SelectTags(byte[] remoteManifest, string installedManifest)
-    {
-        XmlDocument remote = NteOfficialPatcherState.ParseXml(Encoding.UTF8.GetString(remoteManifest));
-        XmlDocument installed = NteOfficialPatcherState.ParseXml(installedManifest);
-        HashSet<string> tags = new(StringComparer.Ordinal);
-        foreach (XmlElement node in installed.SelectNodes("//BaseVersion")!) tags.Add(node.GetAttribute("tag"));
-        foreach (XmlElement node in remote.DocumentElement!.SelectNodes("BaseVersion")!)
-            if (!tags.Contains(node.GetAttribute("tag"))) remote.DocumentElement.RemoveChild(node);
-        return Encoding.UTF8.GetBytes(remote.OuterXml);
-    }
+    internal static byte[] SelectTags(byte[] remoteManifest, string installedManifest, string? releaseXml = null)
+        => NteOfficialPatcherState.SelectInstalledBaseVersions(remoteManifest, null,
+            releaseXml: releaseXml, installedManifest: installedManifest);
 
     internal static Dictionary<string, NteSwitchResource> Read(byte[] xml)
     {
