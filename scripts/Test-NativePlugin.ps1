@@ -55,6 +55,10 @@ public static unsafe class NteNativeSmoke
         if (standard != new Version(0, 1, 6, 2))
             throw new InvalidOperationException("Unexpected API standard: " + standard);
         Version version = ReadVersion("GetPluginVersion");
+        var spaceQuery = (delegate* unmanaged[Cdecl]<int, int>)Find("GetDiskSpaceQueryKindV1");
+        int updateSpace = spaceQuery(2);
+        if (updateSpace == 0 || updateSpace == 2 || spaceQuery(1) != 0 || spaceQuery(4) != 0)
+            throw new InvalidOperationException("Invalid update disk space query contract.");
         ((delegate* unmanaged[Cdecl]<nint, void>)Find("SetLoggerCallback"))(Marshal.GetFunctionPointerForDelegate(Log));
         if (!string.IsNullOrEmpty(expectedVersion))
         {

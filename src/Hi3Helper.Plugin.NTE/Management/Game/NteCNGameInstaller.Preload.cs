@@ -32,7 +32,7 @@ internal partial class NteGameInstaller
             NteOfficialPatcherState.ParseXml(xml).SelectSingleNode("config/Extra/listHash")?.InnerText);
         GameManager.GetGamePath(out string? root);
         NteResListParser manifest = NteResListParser.Parse(
-            NteOfficialPatcherState.SelectInstalledBaseVersions(archive.Manifest, root, manager.Region));
+            NteOfficialPatcherState.SelectInstalledBaseVersions(archive.Manifest, root, manager.Region, xml));
         if (manifest.Version != release.Version.ToString())
             throw new InvalidDataException("The preload manifest differs from the advertised version.");
         return _preloadPlan = new(release.BranchName, release.Version, manifest,

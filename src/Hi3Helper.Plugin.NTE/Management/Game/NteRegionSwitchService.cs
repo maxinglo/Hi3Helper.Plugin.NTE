@@ -269,7 +269,7 @@ internal sealed class NteRegionSwitchService(HttpClient http, Action<string>? en
             string selection = state.Profiles.TryGetValue(target.AppId, out NteSharedProfile? previousTarget)
                 ? previousTarget.ManifestXml
                 : sourceProfile.ManifestXml;
-            byte[] selected = NteRegionSwitchManifest.SelectTags(remote, selection);
+            byte[] selected = NteRegionSwitchManifest.SelectTags(remote, selection, manager.ReleaseConfigXml);
             Dictionary<string, NteSwitchResource> sourceFiles =
                 NteRegionSwitchManifest.Read(Encoding.UTF8.GetBytes(sourceProfile.ManifestXml));
             Dictionary<string, NteSwitchResource> targetFiles = NteRegionSwitchManifest.Read(selected);
