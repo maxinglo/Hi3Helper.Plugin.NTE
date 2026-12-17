@@ -70,7 +70,9 @@ git submodule update --init --recursive
 
 可导入的 ZIP 位于 `artifacts/packages/`。构建脚本编译插件和登录组件，发布脚本检查原生接口、自包含登录宿主和包内容。
 
-在 GitHub Actions 手动运行 **Release NTE Plugin** 时，版本发行页只上传手动导入 ZIP。更新清单和清单引用的文件发布到固定的 `collapse-update` 预发行页。随后，镜像任务通过 GitHub OIDC 将同一安装包和更新文件发布到 `maxing-long/collapse-plugins/nte/`，由 `plugins.freedorm.net` 经 ESA 提供下载。Actions 仓库变量 `ALIBABA_CLOUD_OIDC_PROVIDER_ARN` 和 `ALIBABA_CLOUD_OSS_ROLE_ARN` 指定阿里云身份提供商和发布角色。镜像失败时可以单独重跑镜像任务。
+在 GitHub Actions 手动运行 **Release NTE Plugin** 时，选择 `preview` 并填写基础版本号（如 `1.0.3`）。工作流按该版本已有的最大预览序号递增，依次发布 `v1.0.3-preview.1`、`v1.0.3-preview.2` 等预览包。旧的无序号标签保留。ZIP 文件名包含序号，插件内部仍使用基础版本号，同版本预览包需手动导入。
+
+选择 `stable` 发布正式版时，版本发行页只上传手动导入 ZIP。更新清单和清单引用的文件发布到固定的 `collapse-update` 预发行页。随后，镜像任务通过 GitHub OIDC 将同一安装包和更新文件发布到 `maxing-long/collapse-plugins/nte/`，由 `plugins.freedorm.net` 经 ESA 提供下载。Actions 仓库变量 `ALIBABA_CLOUD_OIDC_PROVIDER_ARN` 和 `ALIBABA_CLOUD_OSS_ROLE_ARN` 指定阿里云身份提供商和发布角色。镜像失败时可以单独重跑镜像任务。
 
 `codex/loginhost-native-aot` 分支将 LoginHost 从 WPF 迁移至 Avalonia，保留原有登录流程与卡片风格。迁移范围、原生发布与隔离验证命令见 [LoginHost Native AOT](docs/loginhost-native-aot.md)。
 
