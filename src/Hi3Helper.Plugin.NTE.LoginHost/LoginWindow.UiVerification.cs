@@ -135,6 +135,7 @@ internal sealed partial class LoginWindow
                     window.Show();
                     await Layout();
                     Check(Visible("account-selector") && Visible("submit"), "saved-page");
+                    Check(window.closeLogin.IsVisible && window.closeLogin.Content is "\u00D7", "saved-page-close-glyph");
                     Check(!Visible("remember") && !Visible("agreement") && !Visible("provider-google"),
                         "saved-page-only-restores");
                     Check(Node<ListBox>("account-selector").ItemCount == 3, "three-synthetic-accounts");

@@ -115,7 +115,8 @@ internal sealed partial class LoginWindow : Window
         heading.Children.Add(subtitle);
         content.Children.Add(heading);
         Button cancel = closeLogin;
-        cancel.Content = "脳";
+        // 关闭符号用 Unicode 转义，避免源文件转码后显示成汉字。
+        cancel.Content = "\u00D7";
         cancel.Width = cancel.Height = 24;
         cancel.HorizontalAlignment = HorizontalAlignment.Right;
         cancel.VerticalAlignment = VerticalAlignment.Top;
