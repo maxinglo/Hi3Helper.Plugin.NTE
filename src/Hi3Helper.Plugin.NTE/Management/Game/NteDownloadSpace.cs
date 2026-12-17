@@ -29,7 +29,7 @@ internal sealed record NteDownloadSpace(long TargetBytes, long TemporaryBytes, l
     private static long Length(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
 
     // Completing a replacement releases its old file only after the new file is verified.
-    // Gain tasks run by ascending cost; loss tasks by descending return. This avoids
+    // Estimate the minimum budget by ascending cost for gains and descending return for losses. This avoids
     // rejecting a feasible update just because a space-releasing job was listed last.
     internal static long RequiredFreeBytes(IEnumerable<NteDownloadSpace> files, long reserve)
     {

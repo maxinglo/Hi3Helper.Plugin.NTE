@@ -87,7 +87,7 @@ internal sealed class ProbeEnvironment : IDisposable
             NteRegionDefinition.MainlandLauncherDirectories;
         foreach (string directory in patcherDirectories)
         {
-            string patcherPath = Path.Combine(gameRoot, directory, NteRegionDefinition.PatcherSdkRelativePath, "config.xml");
+            string patcherPath = Path.Combine(definition.InstalledSdkPath(gameRoot, directory), "config.xml");
             if (!File.Exists(patcherPath)) continue;
             string value = Regex.Match(File.ReadAllText(patcherPath), @"<ResVersion>(\d+(?:\.\d+)+)</ResVersion>").Groups[1].Value;
             if (Version.TryParse(value, out Version? installed) && (officialVersion == null || installed > officialVersion))

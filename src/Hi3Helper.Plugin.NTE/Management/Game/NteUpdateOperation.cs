@@ -15,8 +15,9 @@ namespace Hi3Helper.Plugin.NTE.Management.Game;
 internal sealed class NtePatchFallbackException(string message, Exception? inner = null) : IOException(message, inner);
 
 /// <summary>One release's content cache, shared transfers and leases. No game writes occur while planning.</summary>
-internal sealed class NteUpdateContext(string root, string appId)
+internal sealed class NteUpdateContext(string root, string appId, bool preserveCache = false)
 {
+    private readonly HashSet<string> _preserved = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _references = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _initialReferences = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SemaphoreSlim> _transferLocks = new(StringComparer.OrdinalIgnoreCase);
@@ -77,12 +78,13 @@ internal sealed class NteUpdateContext(string root, string appId)
             _references[path] = _references.GetValueOrDefault(path) + 1;
         foreach (var pair in _references)
         {
+            if (preserveCache && File.Exists(pair.Key)) _preserved.Add(pair.Key);
             _initialReferences.Add(pair.Key, pair.Value);
             _transferLocks.Add(pair.Key, new(1, 1));
         }
     }
 
-    internal bool Shared(string path) => _initialReferences.GetValueOrDefault(path) > 1;
+    internal bool Shared(string path) => _preserved.Contains(path) || _initialReferences.GetValueOrDefault(path) > 1;
     internal SemaphoreSlim TransferLock(string path) => _transferLocks[path];
 
     internal void Release(NteUpdateOperation operation)
@@ -90,7 +92,7 @@ internal sealed class NteUpdateContext(string root, string appId)
         foreach (string path in operation.Leases)
         {
             int remaining = --_references[path];
-            if (remaining == 0)
+            if (remaining == 0 && !_preserved.Contains(path))
             {
                 if (File.Exists(path)) File.Delete(path);
                 if (File.Exists(path + ".tmp.identity")) File.Delete(path + ".tmp.identity");
@@ -106,6 +108,7 @@ internal sealed class NteUpdateOperation
     private readonly NtePatchRoute? _route;
     private readonly List<NteResListEntry> _resources;
     private readonly string? _sourceCache;
+    private readonly string? _otherProfileSource;
     private readonly HashSet<string> _leases = new(StringComparer.OrdinalIgnoreCase);
     private long _scratchBytes;
     private bool _full;
@@ -119,8 +122,10 @@ internal sealed class NteUpdateOperation
 
     internal long ScratchBytes => Volatile.Read(ref _scratchBytes);
 
-    internal NteUpdateOperation(NteGameInstaller.DownloadTask target, NteUpdateContext context, NtePatchRoute? route)
+    internal NteUpdateOperation(NteGameInstaller.DownloadTask target, NteUpdateContext context, NtePatchRoute? route,
+        string? otherProfileSource = null)
     {
+        _otherProfileSource = otherProfileSource;
         Target = target;
         _context = context;
         _route = route;
@@ -148,7 +153,7 @@ internal sealed class NteUpdateOperation
         {
             if (_full) return 0;
             if (_resources.Count == 0)
-                return _sourceCache != null && _context.Shared(_sourceCache) ? Target.TotalSize : 0;
+                return _otherProfileSource != null || _sourceCache != null && _context.Shared(_sourceCache) ? Target.TotalSize : 0;
             long previous = 0, retained = 0, peak = 0;
             foreach (NtePatchEntry step in _route!.Steps)
             {
@@ -216,7 +221,7 @@ internal sealed class NteUpdateOperation
         token.ThrowIfCancellationRequested();
         if (IsDelta)
         {
-            CheckSourceSize(_sourceCache ?? Target.OutputPath);
+            CheckSourceSize(_sourceCache ?? _otherProfileSource ?? Target.OutputPath);
             progress?.Invoke(_route!.SourceSize, _route.SourceSize);
             token.ThrowIfCancellationRequested();
         }
@@ -307,7 +312,7 @@ internal sealed class NteUpdateOperation
             NteGameInstaller.CompleteDownloadedFile(path + ".tmp", path, resource.Filesize, null, token);
         }
 
-        string source = _sourceCache ?? Target.OutputPath;
+        string source = _sourceCache ?? _otherProfileSource ?? Target.OutputPath;
         CheckSourceSize(source);
         List<(string Path, long Size)> produced = [];
         foreach (NtePatchEntry step in _route!.Steps)
@@ -357,7 +362,7 @@ internal sealed class NteUpdateOperation
         Directory.CreateDirectory(Path.GetDirectoryName(Target.OutputPath)!);
         string finalTemporary = Target.OutputPath + ".tmp";
         NteGameInstaller.PrepareTemporaryFile(finalTemporary, Target.ExpectedMd5, Target.TotalSize);
-        if (_context.Shared(source))
+        if (source == _otherProfileSource || _context.Shared(source))
         {
             using FileStream input = File.OpenRead(source);
             using FileStream output = new(finalTemporary, FileMode.Create, FileAccess.Write, FileShare.None,
