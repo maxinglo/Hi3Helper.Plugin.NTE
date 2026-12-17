@@ -8,11 +8,13 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Runtime.InteropServices.Marshalling;
+using System.Text;
 using System.Xml;
 using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
+using Nte.Login;
 
 namespace Hi3Helper.Plugin.NTE.Management.Game;
 
@@ -60,12 +62,38 @@ internal partial class NteGameManager : GameManagerBase
     internal string? ReleaseConfigXml { get; private set; }
     internal NtePreloadRelease? PreloadRelease { get; private set; }
     private string? _lastSelectedPath;
+    private GameVersion? _launcherOnlyVersion;
 
     internal bool IsGamePathCompatible(string gamePath)
     {
         NteRegionConfig? installedRegion = NteConfigProvider.DetectInstalledRegion(gamePath);
-        return installedRegion == null || installedRegion.AppId == Region.AppId ||
+        return installedRegion == null || installedRegion.HostRegion == Region.HostRegion ||
+            !installedRegion.IsOverseas && !Region.IsOverseas ||
             installedRegion.IsOverseas && Region.IsOverseas && NteSharedInstallation.Contains(gamePath, Region);
+    }
+
+    internal bool NeedsMainlandLauncher(string path)
+    {
+        if (Region.IsOverseas) return false;
+        string directory = NteRegionDefinition.From(Region.HostRegion).LauncherDirectoryFor(path);
+        return (Region.IsBilibili || NteRegionDefinition.IsStockBilibili(path)) &&
+            !NteOfficialLauncherInstaller.IsReady(path, Region, directory);
+    }
+
+    internal bool TryGetLauncherOnlyPath([NotNullWhen(true)] out string? path)
+    {
+        path = CurrentGameInstallPath;
+        return !string.IsNullOrEmpty(path) && !Region.IsOverseas && CurrentGameVersion != GameVersion.Empty &&
+            IsGamePathCompatible(path) && File.Exists(Path.Combine(path, Region.GameExecutableName)) &&
+            NeedsMainlandLauncher(path);
+    }
+
+    internal void PreserveVersionAfterLauncherInstall() => _launcherOnlyVersion = CurrentGameVersion;
+
+    internal void RecordInstalledVersion(in GameVersion version)
+    {
+        _launcherOnlyVersion = null;
+        SetCurrentGameVersion(in version);
     }
 
     private bool AcceptCurrentGamePath()
@@ -121,13 +149,16 @@ internal partial class NteGameManager : GameManagerBase
             // 检查游戏主可执行文件是否存在
             string exePath = Path.Combine(CurrentGameInstallPath, Region.GameExecutableName);
 
-            return File.Exists(exePath) && IsGamePathCompatible(CurrentGameInstallPath);
+            return File.Exists(exePath) && IsGamePathCompatible(CurrentGameInstallPath) &&
+                !NeedsMainlandLauncher(CurrentGameInstallPath);
         }
     }
 
     protected override void SetCurrentGameVersionInner(in GameVersion gameVersion)
     {
-        // 版本在 SaveConfig 时持久化
+        // Collapse also applies the API version after installation. Adding a
+        // launcher leaves the shared Client at its previously installed version.
+        if (_launcherOnlyVersion is { } installed) CurrentGameVersion = installed;
     }
 
     protected override void SetGamePathInner(string gamePath)
@@ -141,7 +172,9 @@ internal partial class NteGameManager : GameManagerBase
             ActiveProfile = null;
             Region = _baseRegion;
             CurrentGameVersion = GameVersion.Empty;
+            _launcherOnlyVersion = null;
         }
+        CurrentGameInstallPath = normalized;
         _lastSelectedPath = normalized;
         AcceptCurrentGamePath();
     }
@@ -164,30 +197,28 @@ internal partial class NteGameManager : GameManagerBase
         if (!AcceptCurrentGamePath() || string.IsNullOrEmpty(CurrentGameInstallPath))
             return;
 
-        NteSharedInstallationState? shared = NteSharedInstallation.Load(CurrentGameInstallPath);
+        NteSharedInstallationState? shared = Region.IsOverseas ? NteSharedInstallation.Load(CurrentGameInstallPath) : null;
         if (shared?.Profiles.TryGetValue(Region.AppId, out NteSharedProfile? profile) == true &&
             GameVersion.TryParse(profile.Version, out GameVersion sharedVersion))
         {
             CurrentGameVersion = sharedVersion;
             return;
         }
-        string sdk = ActiveProfile == null
-            ? Nte.Login.NteRegionDefinition.FromLauncherDirectory(Region.LauncherDirectoryName).InstalledSdkPath(CurrentGameInstallPath)
-            : Path.Combine(CurrentGameInstallPath, Region.SdkDirectory);
-        string officialConfigPath = Path.Combine(sdk, "config.xml");
-        if (File.Exists(officialConfigPath))
+        foreach (string directory in Region.PatcherDirectoriesFor(CurrentGameInstallPath))
         {
+            string officialConfigPath = Path.Combine(CurrentGameInstallPath, directory, "config.xml");
+            if (!File.Exists(officialConfigPath)) continue;
             try
             {
-                CurrentGameVersion = ParseReleaseVersion(File.ReadAllText(officialConfigPath));
-                SharedStatic.InstanceLogger.LogInformation("[NteCNGameManager::LoadConfig] Official installed version={V}", CurrentGameVersion);
-                return;
+                GameVersion version = ParseReleaseVersion(File.ReadAllText(officialConfigPath));
+                if (version > CurrentGameVersion) CurrentGameVersion = version;
             }
             catch (Exception ex) when (ex is IOException or XmlException or InvalidDataException)
             {
                 SharedStatic.InstanceLogger.LogWarning(ex, "[NteCNGameManager::LoadConfig] Cannot read official version");
             }
         }
+        if (CurrentGameVersion != GameVersion.Empty) return;
 
         string configPath = Path.Combine(CurrentGameInstallPath, ".collapse_nte_config");
         if (!File.Exists(configPath))
@@ -235,12 +266,14 @@ internal partial class NteGameManager : GameManagerBase
                 File.Exists(Path.Combine(CurrentGameInstallPath, NteProfileStorage.Journal))) return;
             if (NteSharedInstallation.Load(CurrentGameInstallPath) is { } shared && shared.ActiveAppId != Region.AppId) return;
             string configPath = Path.Combine(CurrentGameInstallPath, ".collapse_nte_config");
-            Directory.CreateDirectory(CurrentGameInstallPath);
             string? savedProfile = ActiveProfile?.Id ?? NteResourceCatalog.ReadSelection(CurrentGameInstallPath, Region);
             if (savedProfile != null && !Nte.Login.NteRegionDefinition.ValidResourceProfile(savedProfile))
                 throw new InvalidDataException("Invalid resource profile marker.");
-            File.WriteAllText(configPath, $"GameVersion={CurrentGameVersion}\n" + (Region.IsOverseas ? $"AppId={Region.AppId}\n" : "") +
-                (savedProfile == null ? "" : $"ResourceProfile={savedProfile}\n"));
+            string identity = !Region.IsOverseas && NteRegionDefinition.IsStockBilibili(CurrentGameInstallPath)
+                ? $"AppId={Region.AppId}\nRegion={NteHostRegion.Bilibili}\n" :
+                Region.IsOverseas ? $"AppId={Region.AppId}\n" : "";
+            NteSharedInstallation.WriteAtomic(configPath, Encoding.UTF8.GetBytes($"GameVersion={CurrentGameVersion}\n" + identity +
+                (savedProfile == null ? "" : $"ResourceProfile={savedProfile}\n")));
 
             _requestedProfile = null;
             SharedStatic.InstanceLogger.LogInformation(
@@ -325,7 +358,7 @@ internal partial class NteGameManager : GameManagerBase
             NteRegionConfig active = _baseRegion;
             if (profile != null)
             {
-                var scoped = _baseRegion with { ResourceDirectory = profile.Id };
+                var scoped = (string.IsNullOrEmpty(root) ? _baseRegion : _baseRegion.ProfileLayout(root)) with { ResourceDirectory = profile.Id };
                 bool installed = !string.IsNullOrEmpty(root) && File.Exists(Path.Combine(root, scoped.SdkDirectory, "config.xml"))
                     && File.Exists(Path.Combine(root, scoped.SdkDirectory, "ResList.xml"));
                 if (installed || (!profile.PreviousGame && branch == null && patcher.BranchName != catalog.Default.BranchName))

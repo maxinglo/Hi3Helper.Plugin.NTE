@@ -54,12 +54,12 @@ internal sealed record NteResourceCatalog(NtePatcherConfig Default, IReadOnlyLis
     }
 
     internal static string? ReadSelection(string? root, NteRegionConfig region)
-        => Nte.Login.NteRegionDefinition.ReadResourceProfile(root, region.LauncherDirectoryName, region.AppId);
+        => Nte.Login.NteRegionDefinition.ReadResourceProfile(root, string.IsNullOrEmpty(root) ? region.LauncherDirectoryName : region.ProfileLayout(root).LauncherDirectoryName, region.AppId);
 
     internal static string? ReadBranch(string? root, NteRegionConfig region)
     {
         if (string.IsNullOrEmpty(root)) return null;
-        string path = Path.Combine(root, region.SdkDirectory, "config.xml");
+        string path = Path.Combine(root, region.ProfileLayout(root).SdkDirectory, "config.xml");
         return File.Exists(path) ? NteOfficialPatcherState.ParseXml(File.ReadAllText(path))
             .DocumentElement?["LocalBranch"]?.InnerText.Trim() : null;
     }

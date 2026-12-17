@@ -15,7 +15,7 @@ internal sealed record NteOverseasLaunchPlan(string GameRoot, string GameExecuta
     {
         NteOverseasRegion region = NteOverseasRegion.From(options.Region);
         string root = Path.GetFullPath(options.GameRoot);
-        string platform = Path.Combine(root, region.LauncherDirectory);
+        string platform = Path.Combine(root, region.Installation.LauncherDirectoryFor(root));
         string config = Path.Combine(platform, "Config", "Config.ini");
         foreach (string file in new[]
                  {
@@ -75,7 +75,7 @@ internal sealed record NteOverseasLaunchPlan(string GameRoot, string GameExecuta
             pipeName.AsSpan().ContainsAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"))
             throw new ArgumentException("Invalid game pipe name.", nameof(pipeName));
         NteOverseasRegion region = NteOverseasRegion.From(Region);
-        string platform = Path.Combine(GameRoot, region.LauncherDirectory);
+        string platform = Path.Combine(GameRoot, region.Installation.LauncherDirectoryFor(GameRoot));
         ProcessStartInfo start = new(GameExecutable, GameArguments)
         {
             WorkingDirectory = Path.Combine(GameRoot, "Client"), UseShellExecute = false, RedirectStandardOutput = true,

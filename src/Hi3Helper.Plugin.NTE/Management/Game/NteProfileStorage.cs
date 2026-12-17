@@ -28,8 +28,10 @@ internal sealed record NteProfileReceipt(string Id, string AppId, Dictionary<str
 internal partial class NteProfileJson : JsonSerializerContext;
 
 // 切换等级时保留原有资源；单独删除只处理已停用等级的清单文件，不清理个人数据和共用缓存。
-internal sealed class NteProfileStorage(string root, NteRegionConfig region)
+internal sealed class NteProfileStorage(string root, NteRegionConfig baseRegion)
 {
+    private NteRegionConfig? _layout;
+    private NteRegionConfig Region => _layout ??= baseRegion.ProfileLayout(root);
     internal const string Journal = ".collapse-nte/resource-switch.json";
     internal const string ProgressFile = ".collapse-nte/profile-progress";
     internal static string CompletionStamp(NteGameInstaller.DownloadTask file)
@@ -45,19 +47,19 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
 
     internal string Slot(string id)
     {
-        if (!NteRegionDefinition.ValidResourceProfile(id) || !NteRegionDefinition.IsSupportedAppId(region.AppId))
+        if (!NteRegionDefinition.ValidResourceProfile(id) || !NteRegionDefinition.IsSupportedAppId(Region.AppId))
             throw new InvalidDataException("Invalid resource profile identity.");
-        return PathAt(root, $".collapse-nte/profiles/{region.AppId}/{id}");
+        return PathAt(root, $".collapse-nte/profiles/{Region.AppId}/{id}");
     }
 
     internal void EnsureIdle()
     {
-        NteOfficialPatcherState.EnsureOfficialLauncherClosed(root, region);
+        NteOfficialPatcherState.EnsureOfficialLauncherClosed(root, Region);
         NteSharedInstallation.EnsureGamesClosed(root);
         if (NteSharedInstallation.HasPendingSwitch(root) || NteSharedInstallation.Load(root) != null)
             throw new IOException("Resource switching cannot modify a shared server installation.");
         var installed = NteConfigProvider.DetectInstalledRegion(root);
-        if (installed != null && installed.AppId != region.AppId)
+        if (installed != null && installed.AppId != Region.AppId)
             throw new InvalidDataException("Different installed region.");
     }
 
@@ -65,16 +67,16 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
     {
         string folder = Slot(profile.Id);
         string marker = PathAt(folder, Marker);
-        if (NteResourceCatalog.ReadSelection(folder, region) == null)
+        if (NteResourceCatalog.ReadSelection(folder, Region) == null)
         {
             string old = File.Exists(marker) ? File.ReadAllText(marker) :
-                $"GameVersion={profile.Version}\nAppId={region.AppId}\n";
+                $"GameVersion={profile.Version}\nAppId={Region.AppId}\n";
             NteSharedInstallation.WriteAtomic(marker,
                 Encoding.UTF8.GetBytes(old.TrimEnd() + $"\nResourceProfile={profile.Id}\n"));
         }
         var stamps = profile.Files.Values.ToDictionary(file => file.Path, file =>
             NteSharedInstallation.Stamp(PathAt(folder, file.Path), file.Size, file.Md5));
-        var receipt = new NteProfileReceipt(profile.Id, region.AppId, stamps);
+        var receipt = new NteProfileReceipt(profile.Id, Region.AppId, stamps);
         NteSharedInstallation.WriteAtomic(PathAt(folder, Receipt),
             JsonSerializer.SerializeToUtf8Bytes(receipt, NteProfileJson.Default.NteProfileReceipt));
     }
@@ -82,14 +84,14 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
     internal NteStoredProfile Read(string folder, string id, bool deleting = false, bool recording = false)
     {
         _ = Slot(id);
-        string? selected = NteResourceCatalog.ReadSelection(folder, region);
+        string? selected = NteResourceCatalog.ReadSelection(folder, Region);
         if (!id.Equals(selected, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Profile marker does not match the requested installation.");
         if (folder != root && !recording && File.Exists(PathAt(folder, ProgressFile)))
             throw new IOException("Finish the interrupted profile download before activation or removal.");
-        var scoped = region with { ResourceDirectory = id };
+        var scoped = Region with { ResourceDirectory = id };
         string scopedConfig = scoped.SdkDirectory + "/config.xml";
-        var layout = File.Exists(PathAt(folder, scopedConfig)) ? scoped : region;
+        var layout = File.Exists(PathAt(folder, scopedConfig)) ? scoped : Region;
         string config = layout.SdkDirectory + "/config.xml", list = layout.SdkDirectory + "/ResList.xml";
         string configPath = PathAt(folder, config), listPath = PathAt(folder, list);
         if (!File.Exists(configPath) || !File.Exists(listPath))
@@ -99,7 +101,7 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
         List<string> metadata = [config, list];
         if (File.Exists(PathAt(folder, Marker))) metadata.Add(Marker);
         if (File.Exists(pluginList)) metadata.Add(Path.GetRelativePath(folder, pluginList).Replace('\\', '/'));
-        byte[] bytes = NteResListDecryptor.Decrypt(File.ReadAllBytes(File.Exists(pluginList) ? pluginList : listPath), region.AppId);
+        byte[] bytes = NteResListDecryptor.Decrypt(File.ReadAllBytes(File.Exists(pluginList) ? pluginList : listPath), Region.AppId);
         var files = NteRegionSwitchManifest.Read(bytes);
         if (files.Count == 0 || NteResListParser.Parse(bytes).Version != version)
             throw new InvalidDataException("Missing or stale installed profile manifest.");
@@ -108,7 +110,7 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
         {
             receipt = JsonSerializer.Deserialize(File.ReadAllBytes(PathAt(folder, Receipt)),
                 NteProfileJson.Default.NteProfileReceipt);
-            if (receipt == null || receipt.AppId != region.AppId || receipt.Files.Count != files.Count ||
+            if (receipt == null || receipt.AppId != Region.AppId || receipt.Files.Count != files.Count ||
                 !id.Equals(receipt.Id, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Invalid parked profile receipt.");
         }
@@ -129,7 +131,7 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
 
     private void SetCategory(string from, string to)
     {
-        string path = PathAt(root, region.LauncherDirectoryName + "/UserData/Config/Config.ini");
+        string path = PathAt(root, Region.LauncherDirectoryName + "/UserData/Config/Config.ini");
         if (!File.Exists(path)) return;
         // Pass through unrelated INI bytes, including legacy code pages and line endings.
         string text = Encoding.Latin1.GetString(File.ReadAllBytes(path));
@@ -165,7 +167,7 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
         string oldSlot = Slot(active.Id), nextSlot = Slot(target.Id);
         if (oldSlot.Equals(nextSlot, StringComparison.OrdinalIgnoreCase) || active.Root != root || target.Root != nextSlot)
             throw new InvalidOperationException("Invalid profile switch roots.");
-        var journal = new NteProfileJournal(region.AppId, region.LauncherDirectoryName, active.Id, target.Id,
+        var journal = new NteProfileJournal(Region.AppId, Region.LauncherDirectoryName, active.Id, target.Id,
             active.Paths.ToArray(), target.Paths.ToArray());
         if (File.Exists(JournalPath)) throw new IOException("Pending resource switch.");
         foreach (string path in journal.Outgoing) Validate(path, active.Id);
@@ -207,7 +209,7 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
         if (!File.Exists(JournalPath)) return;
         var journal = JsonSerializer.Deserialize(File.ReadAllBytes(JournalPath), NteProfileJson.Default.NteProfileJournal)
             ?? throw new InvalidDataException("Empty resource switch journal.");
-        if (journal.AppId != region.AppId || journal.Launcher != region.LauncherDirectoryName ||
+        if (journal.AppId != Region.AppId || journal.Launcher != Region.LauncherDirectoryName ||
             journal.From.Equals(journal.To, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Wrong resource switch journal.");
         string next = Slot(journal.To), old = Slot(journal.From);
@@ -228,7 +230,7 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
     internal long RemoveInactive(string id, CancellationToken token)
     {
         EnsureIdle();
-        string active = NteResourceCatalog.ReadSelection(root, region)
+        string active = NteResourceCatalog.ReadSelection(root, Region)
             ?? throw new InvalidDataException("Unknown active profile.");
         if (active.Equals(id, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Cannot delete the active profile.");
@@ -257,7 +259,7 @@ internal sealed class NteProfileStorage(string root, NteRegionConfig region)
         if (path.Split('/', '\\').Any(part => part is "" or "." or ".." || part.EndsWith(' ') || part.EndsWith('.')))
             throw new InvalidDataException("Invalid profile path.");
         if (path == Marker || path.StartsWith("Client/", StringComparison.OrdinalIgnoreCase)) return;
-        foreach (var layout in new[] { region, region with { ResourceDirectory = id } })
+        foreach (var layout in new[] { Region, Region with { ResourceDirectory = id } })
             if (path == layout.SdkDirectory + "/config.xml" || path == layout.SdkDirectory + "/ResList.xml" ||
                 PathAt(root, path) == NteInstalledManifest.PathFor(root, layout)) return;
         throw new InvalidDataException("Unexpected resource profile path.");

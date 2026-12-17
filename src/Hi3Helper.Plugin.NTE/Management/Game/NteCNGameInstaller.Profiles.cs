@@ -46,7 +46,7 @@ internal partial class NteGameInstaller
             !stagedId.Equals(target.Id, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Unexpected resource profile in the staging directory.");
         var source = store.Read(root, current);
-        var stagedManager = new NteGameManager(_downloadHttpClient, manager.BaseRegion);
+        var stagedManager = new NteGameManager(_downloadHttpClient, manager.BaseRegion.ProfileLayout(root));
         stagedManager.SetGamePath(slot);
         if (NteResourceCatalog.ReadSelection(slot, manager.BaseRegion) == null)
             await stagedManager.SelectInstallProfileAsync(target.Id, token).ConfigureAwait(false);
@@ -63,7 +63,7 @@ internal partial class NteGameInstaller
         foreach (var file in NteRegionSwitchManifest.Read(staged._selectedManifest).Values)
             _ = NteSharedInstallation.ManagedPath(slot, file.Path);
         string pending = NteSharedInstallation.ManagedPath(slot, NteProfileStorage.ProgressFile);
-        var files = BuildDownloadTasks(staged._cachedResList, slot, false, false, token);
+        var files = BuildDownloadTasks(staged._cachedResList, slot, token);
         if (File.Exists(pending))
         {
             var completed = File.ReadLines(pending).ToHashSet(StringComparer.Ordinal);
