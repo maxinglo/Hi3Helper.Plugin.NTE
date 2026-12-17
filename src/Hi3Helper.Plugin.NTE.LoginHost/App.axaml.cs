@@ -155,8 +155,25 @@ public partial class App : Application
             }
             else
             {
-                using GameLoginHost host = new(options, window!);
-                if (!await host.RunAsync()) exitCode = 1;
+                try
+                {
+                    using GameLoginHost host = new(options, window!);
+                    if (!await host.RunAsync()) exitCode = 1;
+                }
+                catch (NteCnLaunchException error) when (error.Key == "CnUnsupportedSdk")
+                {
+                    // 国服 SDK 尚未适配时，弹窗允许仅本次改用官方启动器，保留默认登录方式。
+                    NteHostStartupDiagnostics.TryWrite(NteHostStartupDiagnostics.DefaultPath, error, error.Key);
+                    if (!await window!.ShowFailureAsync(Localization.LoginText.Get(error.Key), offerOfficialLauncher: true))
+                    {
+                        exitCode = 1;
+                        return;
+                    }
+
+                    window.Hide();
+                    officialLaunch = true;
+                    if (!await OfficialGameHost.RunAsync(options)) exitCode = 1;
+                }
             }
         }
         catch (Exception ex)
