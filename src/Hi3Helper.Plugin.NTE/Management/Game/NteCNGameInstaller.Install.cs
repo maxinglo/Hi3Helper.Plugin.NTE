@@ -125,6 +125,7 @@ internal partial class NteGameInstaller
                             BuildDownloadTasks(resListParser, gamePath, true, true, token, _installedResList,
                                 Preparing, _verificationCache, PreparingFile), token,
                         TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
+        NteObsoleteFiles? obsolete = ordinaryUpdate ? PlanObsoleteFiles(gamePath, token) : null;
         if (ordinaryUpdate) allTasks = downloadTasks;
         downloadTasks.Sort((left, right) => right.TotalSize.CompareTo(left.TotalSize));
         List<NteDownloadJob> jobs = downloadTasks.Select(task => new NteDownloadJob(task)).ToList();
@@ -135,11 +136,13 @@ internal partial class NteGameInstaller
         int downloadedCount = totalFileCount - jobs.Count;
         foreach (NteDownloadJob job in jobs) job.ReportedBytes = job.Space.ResumableBytes;
         DriveInfo drive = new(Path.GetPathRoot(Path.GetFullPath(gamePath))!);
-        NteDownloadScheduler scheduler = new(jobs, () => drive.AvailableFreeSpace);
+        long required = NteDownloadSpace.RequiredFreeBytes(jobs.Select(job => job.Space), NteDownloadScheduler.ReserveBytes);
+        obsolete?.MakeRoom(required, () => drive.AvailableFreeSpace, token);
+        NteDownloadScheduler scheduler = new(jobs, () => drive.AvailableFreeSpace, prioritizeReclaim: ordinaryUpdate);
         SharedStatic.InstanceLogger.LogInformation(
             "[NTE Download] Mode={Mode}, pending files={Files}, remaining network bytes={Remaining}, required additional space={Required}, network slots={Slots}, source checks=1, local verification threads=1",
             installerKind, jobs.Count, jobs.Sum(job => job.Space.NetworkBytes),
-            NteDownloadSpace.RequiredFreeBytes(jobs.Select(job => job.Space), NteDownloadScheduler.ReserveBytes),
+            required,
             MaxParallelDownloads);
         if (jobs.Any(j => j.File.UpdateOperation != null))
             SharedStatic.InstanceLogger.LogInformation(
@@ -404,6 +407,8 @@ internal partial class NteGameInstaller
                 }, token).ConfigureAwait(false);
         }
 
+        obsolete?.Finish(token);
+
         // 保存版本信息
         if (originalManifest != null && selectedManifest != null && releaseXml != null)
             NteOfficialPatcherState.Commit(gamePath, branchName, mgr.AppId, releaseXml,
@@ -453,8 +458,21 @@ internal partial class NteGameInstaller
     }
 
     /// <summary>
-    /// 计算已下载文件的总大小。
+    /// 枚举资源清单中的全部目标文件，包括归档条目和可选分组。
     /// </summary>
+    internal static List<DownloadTask> BuildDownloadTasks(NteResListParser resList, string gamePath,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        List<DownloadTask> downloadTasks = [];
+
+        AddDirectResourceTasks(downloadTasks, resList.Resources, gamePath);
+        AddPakEntryTasks(downloadTasks, resList.Paks, gamePath);
+        AddDirectResourceTasks(downloadTasks, resList.BaseVersionResources, gamePath);
+        AddPakEntryTasks(downloadTasks, resList.BaseVersionPaks, gamePath);
+        return downloadTasks;
+    }
+
     internal static List<DownloadTask> BuildDownloadTasks(
         NteResListParser resList,
         string gamePath,
@@ -466,13 +484,7 @@ internal partial class NteGameInstaller
         NteFileVerificationCache? verificationCache = null,
         Action<long, long>? perFileProgress = null)
     {
-        List<DownloadTask> downloadTasks = [];
-
-        AddDirectResourceTasks(downloadTasks, resList.Resources, gamePath);
-        AddPakEntryTasks(downloadTasks, resList.Paks, gamePath);
-        AddDirectResourceTasks(downloadTasks, resList.BaseVersionResources, gamePath);
-        AddPakEntryTasks(downloadTasks, resList.BaseVersionPaks, gamePath);
-
+        List<DownloadTask> downloadTasks = BuildDownloadTasks(resList, gamePath, token);
         if (!onlyMissing)
             return downloadTasks;
 

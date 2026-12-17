@@ -42,10 +42,13 @@ internal sealed class NteDownloadScheduler
     private TaskCompletionSource changed = NewSignal();
     private int completed;
     private readonly int total;
+    private readonly bool prioritizeReclaim;
     private bool prepareSources;
 
-    internal NteDownloadScheduler(IReadOnlyList<NteDownloadJob> jobs, Func<long> freeSpace)
+    internal NteDownloadScheduler(IReadOnlyList<NteDownloadJob> jobs, Func<long> freeSpace,
+        bool prioritizeReclaim = false)
     {
+        this.prioritizeReclaim = prioritizeReclaim;
         this.freeSpace = freeSpace;
         total = jobs.Count;
         pending = jobs.ToList();
@@ -373,12 +376,15 @@ internal sealed class NteDownloadScheduler
 
     private void SortPending()
     {
+        // 优先替换当前空间放得下且净释放最多的文件，放不下时由 TakeAsync 继续找低成本任务。
         NteDownloadJob[] sorted = pending
             .OrderByDescending(job => job.Space.ReclaimedBytes >= job.Space.AdditionalBytes)
-            .ThenBy(job =>
-                job.Space.ReclaimedBytes >= job.Space.AdditionalBytes
-                    ? job.Space.AdditionalBytes
-                    : -job.Space.ReclaimedBytes)
+            .ThenByDescending(job => prioritizeReclaim
+                ? Math.Max(0, job.Space.ReclaimedBytes - job.Space.AdditionalBytes)
+                : 0)
+            .ThenBy(job => job.Space.ReclaimedBytes >= job.Space.AdditionalBytes
+                ? job.Space.AdditionalBytes
+                : -job.Space.ReclaimedBytes)
             .ThenByDescending(job => job.Space.NetworkBytes).ToArray();
         pending.Clear();
         pending.AddRange(sorted);
