@@ -23,6 +23,9 @@ internal sealed class NteSdkProtocol
     { Application = application; Version = version; }
 
     internal NteSdkRegistration ReadRegistration(ReadOnlySpan<byte> frame, int clientId)
+        => ReadRegistration(frame, clientId, this);
+
+    internal static NteSdkRegistration ReadRegistration(ReadOnlySpan<byte> frame, int clientId, NteSdkProtocol? expected)
     {
         if (clientId <= 0 || frame.Length != 1244 || BinaryPrimitives.ReadUInt32LittleEndian(frame) != 0x6B647331 ||
             BinaryPrimitives.ReadUInt32LittleEndian(frame[4..]) != 0 || BinaryPrimitives.ReadInt32LittleEndian(frame[8..]) != frame.Length)
@@ -31,9 +34,16 @@ internal sealed class NteSdkProtocol
         try
         {
             for (int i = 0; i < body.Length; i++) body[i] ^= unchecked((byte)clientId);
-            if (ReadField(body, 4, 256) != Application || ReadField(body, 0x40C, 64) != Version)
+            string version = ReadField(body, 0x40C, 64);
+            NteSdkProtocol protocol = expected ?? version switch
+            {
+                Version208 => Cn208,
+                Version209 => Cn209,
+                _ => throw new NteCnLaunchException("CnUnsupportedSdk")
+            };
+            if (ReadField(body, 4, 256) != protocol.Application || version != protocol.Version)
                 throw new InvalidDataException("Registration does not match the selected SDK protocol.");
-            return new(this, clientId, body);
+            return new(protocol, clientId, body);
         }
         catch { CryptographicOperations.ZeroMemory(body); throw; }
     }
