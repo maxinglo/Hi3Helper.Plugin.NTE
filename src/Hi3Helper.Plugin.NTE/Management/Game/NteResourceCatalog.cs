@@ -14,6 +14,8 @@ internal sealed record NteResourceProfile(string Id, IReadOnlyDictionary<string,
 internal sealed record NteResourceCatalog(NtePatcherConfig Default, IReadOnlyList<NteResourceProfile> Profiles)
 {
     internal string? Checksum { get; init; }
+    internal string? RulesChecksum { get; init; }
+    internal NteResourceExclusions? Exclusions { get; init; }
 
     internal static NteResourceCatalog Parse(NtePatcherConfig fallback, string? json)
     {

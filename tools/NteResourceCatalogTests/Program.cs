@@ -36,10 +36,19 @@ if (args.Contains("--live"))
         var loader = new NteGameInstaller(local, client);
         var resources = await loader.GetIntegrityManifestAsync(default);
         local.GetCurrentGameVersion(out var installed);
+        var storage = new NteProfileStorage(args[1], local.BaseRegion);
+        if (local.ActiveProfile is { } active)
+        {
+            Console.WriteLine($"Active ownership: {storage.Read(args[1], active.Id).Files.Count} resources");
+            foreach (var profile in local.ResourceCatalog!.Profiles.Where(x => x.Id != active.Id))
+                Console.WriteLine(await loader.PrepareProfileAsync(profile.Id, false, null, null, default));
+        }
         Console.WriteLine($"Active {local.ActiveProfile?.Id}, installed {installed}, remote {resources.Version}, {resources.GetTotalExtractedSize()} bytes");
     }
     return;
 }
+
+await ProfileTests.RunAsync();
 
 using Fixture handler = new();
 using HttpClient http = new(handler);
@@ -104,6 +113,7 @@ finally { installer.Dispose(); root.Delete(true); }
 
 sealed class Fixture : HttpMessageHandler
 {
+    public string? CustomManifest;
     public const string Manifest = "<ResList version='1.2.3' tag='baseTag'><Res filename='a' filesize='1' md5='01234567890123456789012345678901'/></ResList>";
     public bool Multi;
     public int ListReads;
@@ -133,7 +143,7 @@ sealed class Fixture : HttpMessageHandler
         string profile = Multi ? $"<File Path='/{App}/ClientConfig/GameListConfig.json' Size='{list.Length}' Checksum='{Hash(list)}'/>" : "";
         string branch = request.RequestUri.Segments[1].TrimEnd('/');
         string version = branch.StartsWith("preview_") ? "1.2.4" : "1.2.3";
-        string manifest = Manifest.Replace("1.2.3", version);
+        string manifest = (CustomManifest ?? Manifest).Replace("1.2.3", version);
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = name switch
@@ -142,7 +152,7 @@ sealed class Fixture : HttpMessageHandler
                 "AllFiles.xml" => new StringContent($"<All_Files><File Path='/{App}/PatcherConfig/PatcherConfig.json'/>{profile}</All_Files>"),
                 "PatcherConfig.json.zip" => Zip("PatcherConfig.json", JsonSerializer.Serialize(Config("base"))),
                 "GameListConfig.json.zip" => Zip("GameListConfig.json", list),
-                "config.xml" => new StringContent($"<config><ResVersion>{version}</ResVersion><PreReleaseStatus>start</PreReleaseStatus><PreReleaseBranch>preview_{branch}</PreReleaseBranch><PreReleaseVersion>1.2.4</PreReleaseVersion><Extra><listHash>{Hash(manifest)}</listHash></Extra></config>"),
+                "config.xml" => new StringContent($"<config><ResVersion>{version}</ResVersion><PreReleaseStatus>start</PreReleaseStatus><PreReleaseBranch>preview_{branch}</PreReleaseBranch><PreReleaseVersion>1.2.4</PreReleaseVersion><ResSize>3</ResSize><Extra><diffHash>01234567890123456789012345678901</diffHash><listHash>{Hash(manifest)}</listHash></Extra></config>"),
                 "ResList.bin.zip" => Zip("ResList.bin", manifest),
                 _ => throw new Exception(name)
             }

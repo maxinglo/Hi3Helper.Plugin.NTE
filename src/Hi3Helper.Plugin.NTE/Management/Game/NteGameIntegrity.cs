@@ -135,7 +135,7 @@ internal partial class NteIntegrityJsonContext : JsonSerializerContext;
 
 internal static class NteGameOperation
 {
-    internal static FileStream Acquire(string gameRoot)
+    internal static FileStream Acquire(string gameRoot, bool recoveringProfile = false)
     {
         string key = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
             Path.GetFullPath(gameRoot).TrimEnd(Path.DirectorySeparatorChar).ToUpperInvariant())));
@@ -143,8 +143,14 @@ internal static class NteGameOperation
         Directory.CreateDirectory(directory);
         try
         {
-            return new(Path.Combine(directory, key + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite,
+            FileStream operation = new(Path.Combine(directory, key + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite,
                 FileShare.None, 1, FileOptions.DeleteOnClose);
+            if (!recoveringProfile && File.Exists(Path.Combine(gameRoot, NteProfileStorage.Journal)))
+            {
+                operation.Dispose();
+                throw new InvalidOperationException("Recover the interrupted resource profile switch first.");
+            }
+            return operation;
         }
         catch (IOException ex) { throw new IOException("Another NTE update or integrity check is using this game directory.", ex); }
     }

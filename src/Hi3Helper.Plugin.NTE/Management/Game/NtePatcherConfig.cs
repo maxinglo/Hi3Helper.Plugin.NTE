@@ -44,10 +44,17 @@ internal sealed record NtePatcherConfig(string BranchName, string AppId, string[
             return new(result, []);
 
         string? checksum = manifest.Files.FirstOrDefault(file => file.Path == list)?.Md5;
-        if (checksum != null && previous?.Checksum == checksum && previous.Default.AppId == region.AppId)
-            return previous with { Default = result };
-        string json = await client.ReadTextAsync(manifest.GetArchiveUrl(list), token).ConfigureAwait(false);
-        return NteResourceCatalog.Parse(result, json) with { Checksum = checksum };
+        var ini = manifest.Files.FirstOrDefault(file =>
+            file.Path.TrimStart('/').Equals("Config/Config.ini", StringComparison.OrdinalIgnoreCase));
+        var catalog = checksum != null && previous?.Checksum == checksum && previous.Default.AppId == region.AppId
+            ? previous with { Default = result }
+            : NteResourceCatalog.Parse(result, await client.ReadTextAsync(manifest.GetArchiveUrl(list), token)
+                .ConfigureAwait(false)) with { Checksum = checksum };
+        if (catalog.RulesChecksum == ini?.Md5) return catalog;
+        var rules = ini == null ? null : NteResourceExclusions.Parse(
+            await client.ReadTextAsync(manifest.GetArchiveUrl(ini.Path), token).ConfigureAwait(false),
+            region.GameExecutableName);
+        return catalog with { Exclusions = rules, RulesChecksum = ini?.Md5 };
     }
 
     internal static NtePatcherConfig Parse(string json, string expectedAppId = Nte.Login.NteRegionDefinition.CnAppId)

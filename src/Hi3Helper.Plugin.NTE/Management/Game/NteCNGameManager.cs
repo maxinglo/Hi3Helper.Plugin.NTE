@@ -21,14 +21,15 @@ internal partial class NteGameManager : GameManagerBase
 {
     private readonly NteRegionConfig _baseRegion;
     internal NteRegionConfig Region { get; private set; }
+    internal NteRegionConfig BaseRegion => _baseRegion;
     internal NteResourceCatalog? ResourceCatalog { get; private set; }
     internal NteResourceProfile? ActiveProfile { get; private set; }
     private string? _requestedProfile;
     private string? _resolvedPath;
-    internal sealed record ReleaseIdentity(string? Root, string? Profile, string Sdk, string Branch, string Xml);
+    internal sealed record ReleaseIdentity(string? Root, string? Profile, string Sdk, string Branch, string Xml, string? Rules);
     internal ReleaseIdentity? CurrentRelease => ReleaseConfigXml == null || ApiGameVersion == GameVersion.Empty ||
         CurrentGameInstallPath != _resolvedPath ? null :
-        new(_resolvedPath, ActiveProfile?.Id, Region.SdkDirectory, BranchName, ReleaseConfigXml);
+        new(_resolvedPath, ActiveProfile?.Id, Region.SdkDirectory, BranchName, ReleaseConfigXml, ResourceCatalog?.RulesChecksum);
 
     internal async Task<NteResourceCatalog> RefreshCatalogAsync(CancellationToken token)
         => ResourceCatalog = await NtePatcherConfig.DiscoverCatalogAsync(ApiResponseHttpClient, token,
@@ -145,6 +146,18 @@ internal partial class NteGameManager : GameManagerBase
         AcceptCurrentGamePath();
     }
 
+    internal void ReloadProfile()
+    {
+        ActiveProfile = null;
+        Region = _baseRegion;
+        _requestedProfile = null;
+        _resolvedPath = null;
+        ReleaseConfigXml = null;
+        PreloadRelease = null;
+        ApiGameVersion = ApiPreloadGameVersion = GameVersion.Empty;
+        LoadConfig();
+    }
+
     public override void LoadConfig()
     {
         CurrentGameVersion = GameVersion.Empty;
@@ -218,7 +231,8 @@ internal partial class NteGameManager : GameManagerBase
 
         try
         {
-            if (NteSharedInstallation.HasPendingSwitch(CurrentGameInstallPath)) return;
+            if (NteSharedInstallation.HasPendingSwitch(CurrentGameInstallPath) ||
+                File.Exists(Path.Combine(CurrentGameInstallPath, NteProfileStorage.Journal))) return;
             if (NteSharedInstallation.Load(CurrentGameInstallPath) is { } shared && shared.ActiveAppId != Region.AppId) return;
             string configPath = Path.Combine(CurrentGameInstallPath, ".collapse_nte_config");
             Directory.CreateDirectory(CurrentGameInstallPath);

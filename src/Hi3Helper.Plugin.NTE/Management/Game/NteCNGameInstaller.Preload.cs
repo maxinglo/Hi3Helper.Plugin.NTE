@@ -31,7 +31,8 @@ internal partial class NteGameInstaller
             NteOfficialPatcherState.ParseXml(xml).SelectSingleNode("config/Extra/listHash")?.InnerText);
         GameManager.GetGamePath(out string? root);
         NteResListParser manifest = NteResListParser.Parse(
-            NteOfficialPatcherState.SelectInstalledBaseVersions(archive.Manifest, root, manager.Region, xml));
+            NteOfficialPatcherState.SelectInstalledBaseVersions(archive.Manifest, root, manager.Region, xml,
+                exclusions: manager.ResourceCatalog?.Exclusions));
         if (manifest.Version != release.Version.ToString())
             throw new InvalidDataException("The preload manifest differs from the advertised version.");
         var patches = NtePatchList.Parse(archive.Patches, xml);
@@ -142,7 +143,7 @@ internal partial class NteGameInstaller
         SharedStatic.InstanceLogger.LogInformation(
             "[NTE Update Plan] Comparing {Files} entries using metadata only; source checksums are deferred until before delta download.",
             targets.Count);
-        NteUpdateContext context = new(gameRoot, appId, _verificationCache);
+        NteUpdateContext context = new(_profileSource?.Root ?? gameRoot, appId, _verificationCache, _profileSource != null);
         Dictionary<string, DownloadTask> previous = _installedResList == null
             ? []
             : BuildDownloadTasks(_installedResList, gameRoot, false, false, token)
@@ -192,7 +193,28 @@ internal partial class NteGameInstaller
                                       old.ExpectedMd5.Equals(md5, StringComparison.OrdinalIgnoreCase)
                                     : !target.ExpectedMd5.Equals(md5, StringComparison.OrdinalIgnoreCase))));
             if (route != null && route.NetworkBytes >= fullRemaining && route.Steps.Count != 0) route = null;
-            NteUpdateOperation operation = new(target, context, route);
+            string? source = null;
+            if (_profileSource != null && !installed.Exists)
+            {
+                string relative = Path.GetRelativePath(gameRoot, target.OutputPath).Replace('\\', '/');
+                if (_profileSource.Files.TryGetValue(relative, out var existing))
+                {
+                    string original = NteSharedInstallation.ManagedPath(_profileSource.Root, relative);
+                    if (File.Exists(original) && new FileInfo(original).Length == existing.Size)
+                    {
+                        var candidate = _releasePatches.FindRoute(target, null, (_, _) => false,
+                            r => context.Remaining(r, token), (hash, size) => size == existing.Size &&
+                                hash.Equals(existing.Md5, StringComparison.OrdinalIgnoreCase));
+                        if (candidate != null && (candidate.Steps.Count == 0 || candidate.NetworkBytes < fullRemaining)
+                            && (route == null || candidate.NetworkBytes < route.NetworkBytes))
+                        {
+                            source = original;
+                            route = candidate;
+                        }
+                    }
+                }
+            }
+            NteUpdateOperation operation = new(target, context, route, source);
             operations.Add(operation);
             result.Add(operation.AsTask());
         }

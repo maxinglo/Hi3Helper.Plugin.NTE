@@ -336,6 +336,9 @@ internal partial class NteGameInstaller
         {
             lock (progressLock)
             {
+                if (_profileSource != null && job.File.UpdateOperation is { } completed)
+                    File.AppendAllText(NteSharedInstallation.ManagedPath(gamePath, NteProfileStorage.ProgressFile),
+                        NteProfileStorage.CompletionStamp(completed.Target) + "\n");
                 ReportBytes(job, job.File.TotalSize);
                 downloadedCount++;
                 PublishProgress(true);
@@ -390,7 +393,7 @@ internal partial class NteGameInstaller
             return;
         }
 
-        if (mgr.Region.IsTaiwan)
+        if (mgr.Region.IsTaiwan && _profileSource == null)
         {
             progressStateDelegate?.Invoke(InstallProgressState.Download);
             await new NteOfficialLauncherInstaller(_downloadHttpClient).InstallAsync(gamePath, mgr.Region,

@@ -32,7 +32,8 @@ internal static class NteOfficialPatcherState
 
     // 预下载、正式更新和完整性修复按目标版本的分组选择资源，不固定组名，也不复制旧组的文件清单。
     internal static byte[] SelectInstalledBaseVersions(byte[] remoteManifest, string? gameRoot,
-        NteRegionConfig? region = null, string? releaseXml = null, string? installedManifest = null)
+        NteRegionConfig? region = null, string? releaseXml = null, string? installedManifest = null,
+        NteResourceExclusions? exclusions = null)
     {
         XmlDocument remote = ParseXml(Encoding.UTF8.GetString(remoteManifest));
         XmlElement root = remote.DocumentElement ?? throw new InvalidDataException("Missing resource manifest.");
@@ -61,6 +62,7 @@ internal static class NteOfficialPatcherState
             if (!tags.Contains(group.GetAttribute("tag").Trim()))
                 root.RemoveChild(group);
 
+        if (region != null) exclusions?.Apply(root, gameRoot, region);
         return Encoding.UTF8.GetBytes(remote.OuterXml);
     }
 

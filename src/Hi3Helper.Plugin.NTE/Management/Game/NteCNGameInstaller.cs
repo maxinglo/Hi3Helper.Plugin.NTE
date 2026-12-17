@@ -123,7 +123,8 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         _originalRemoteManifest = resListXmlBytes;
         GameManager.GetGamePath(out string? currentPath);
         _selectedManifest =
-            NteOfficialPatcherState.SelectInstalledBaseVersions(resListXmlBytes, currentPath, mgr.Region, mgr.ReleaseConfigXml);
+            NteOfficialPatcherState.SelectInstalledBaseVersions(resListXmlBytes, currentPath, mgr.Region, mgr.ReleaseConfigXml,
+                exclusions: mgr.ResourceCatalog?.Exclusions);
         _cachedResList = NteResListParser.Parse(_selectedManifest);
         if (_cachedResList.Version != gameVersion)
             throw new InvalidDataException("Resource manifest does not match the selected game version.");
@@ -303,7 +304,7 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
             return;
 
         NteSharedInstallationState? shared = NteSharedInstallation.Load(installPath);
-        using FileStream? sharedOperation = shared != null ? NteGameOperation.Acquire(installPath) : null;
+        using FileStream sharedOperation = NteGameOperation.Acquire(installPath);
         if (shared != null)
         {
             NteSharedInstallation.EnsureGamesClosed(installPath);
