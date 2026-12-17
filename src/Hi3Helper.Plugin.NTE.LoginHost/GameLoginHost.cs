@@ -23,6 +23,7 @@ internal sealed class GameLoginHost(NteHostLaunchOptions options, LoginWindow wi
     private Task loginTask = Task.CompletedTask;
     private readonly TaskCompletionSource loginFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private ProbeEnvironment? context;
+    internal bool OfficialRequested { get; private set; }
     private NteCnSdkCompatibility? compatibility;
     private BilibiliPcSdk? bilibiliSdk;
     private byte[]? bilibiliInitialization;
@@ -133,9 +134,13 @@ internal sealed class GameLoginHost(NteHostLaunchOptions options, LoginWindow wi
             window.CancelForGameExit();
             string message = error is NteCnLaunchException channelFailure ? LoginText.Get(channelFailure.Key)
                 : "登录组件与游戏的通信或窗口初始化失败。游戏仍在运行，请退出游戏后重试。";
-            Task dismissed = window.ShowFailureAsync(message);
+            bool unsupported = error is NteCnLaunchException { Key: "CnUnsupportedSdk" };
+            Task<bool> dismissed = window.ShowFailureAsync(message, offerOfficialLauncher: unsupported);
             await Task.WhenAny(dismissed, exit);
-            if (dismissed.IsCompleted && !exit.IsCompleted) window.Hide();
+            if (!dismissed.IsCompletedSuccessfully) return;
+            window.Hide();
+            OfficialRequested = dismissed.Result;
+            if (OfficialRequested && !game.HasExited) game.CloseMainWindow();
         }, () => lifetime.IsCancellationRequested, async () =>
         {
             lifetime.Cancel();
@@ -183,10 +188,13 @@ internal sealed class GameLoginHost(NteHostLaunchOptions options, LoginWindow wi
                             await pipe.WriteAsync(response, lifetime.Token);
                             await pipe.FlushAsync(lifetime.Token);
                         }
-                        if (operation == 0 && count == 1244 && authentication == null)
+                        if (operation == 0 && authentication == null)
                         {
+                            if (count != 1244) throw new NteCnLaunchException("CnUnsupportedSdk");
                             NteHostStartupDiagnostics.Phase("sdk-registration-received");
-                            using NteSdkRegistration registration = compatibility!.Protocol.ReadRegistration(buffer.AsSpan(0, count), clientId);
+                            using NteSdkRegistration registration = NteSdkProtocol.ReadRegistration(
+                                buffer.AsSpan(0, count), clientId, compatibility!.ExpectedProtocol);
+                            compatibility = compatibility with { ExpectedProtocol = registration.Protocol };
                             callback = ProbeCallbackTransport.FromRegistration(registration, context!.WindowHandle);
                             _ = ProbeBootConfig.Inspect(compatibility, registration, application,
                                 inspectWithApplicationKey: (configuration, key) =>

@@ -25,6 +25,32 @@ internal sealed partial class LoginWindow
         string currentCase = "startup";
         try
         {
+            LoginText.UseLanguage("zh-CN");
+            foreach (string action in new[] { "official", "close", "dismiss", "other-error" })
+            {
+                currentCase = "startup/" + action;
+                LoginWindow failure = new(true) { syntheticLayoutOnly = true };
+                try
+                {
+                    bool offer = action != "other-error";
+                    Task<bool> choice = failure.ShowFailureAsync(LoginText.Get(offer ? "CnUnsupportedSdk" : "StartupFailed"), offerOfficialLauncher: offer);
+                    failure.UpdateLayout();
+                    if (failure.officialLauncher.IsVisible != offer ||
+                        (offer && failure.officialLauncher.Bounds.Height <= 0))
+                        throw new InvalidDataException(currentCase + "/visibility");
+                    Button button = action == "official" ? failure.officialLauncher :
+                        action == "dismiss" ? failure.closeLogin : failure.login;
+                    button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    if (await choice.WaitAsync(TimeSpan.FromSeconds(2)) != (action == "official"))
+                        throw new InvalidDataException(currentCase + "/choice");
+                    checks.Add(currentCase);
+                }
+                finally
+                {
+                    failure.Shutdown();
+                }
+            }
+
             currentCase = "official-shortcuts";
             LoginText.UseLanguage("zh-CN");
             List<Environment.SpecialFolder> writtenShortcuts = [];
