@@ -2,9 +2,11 @@ using Hi3Helper.Plugin.Core;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,94 +15,49 @@ namespace Hi3Helper.Plugin.NTE.Management.Game;
 internal sealed class NtePatchFallbackException(string message, Exception? inner = null) : IOException(message, inner);
 
 /// <summary>One release's content cache, shared transfers and leases. No game writes occur while planning.</summary>
-internal sealed class NteUpdateContext(string root, string appId, NteFileVerificationCache verification)
+internal sealed class NteUpdateContext(string root, string appId)
 {
     private readonly Dictionary<string, int> _references = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _initialReferences = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SemaphoreSlim> _transferLocks = new(StringComparer.OrdinalIgnoreCase);
-    private readonly SemaphoreSlim _sourceVerification = new(1, 1);
-    internal NteFileVerificationCache Verification => verification;
     internal string PathFor(string md5, long size) => NtePreloadCache.PathFor(root, appId, md5, size);
 
     internal bool Cached(string md5, long size, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        // Planning is metadata-only. A completed cache is verified by the local worker before use.
-        try
-        {
-            string path = PathFor(md5, size);
-            FileInfo info = new(path);
-            return info.Exists && info.Length == size && verification.KnownValidity(path, size, md5) != false;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        return NteGameInstaller.HasExpectedSize(PathFor(md5, size), size);
     }
 
-    internal async Task VerifySourceBeforeDownloadAsync(string path, string md5, long size, CancellationToken token,
-        Action<long, long>? progress)
+    private string AppliedPath(string output)
     {
-        token.ThrowIfCancellationRequested();
-        // A prepared transfer must not wait behind the next file's long source check.
-        try
-        {
-            if (verification.IsVerified(path, size, md5)) return;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            throw new NtePatchFallbackException("Cannot read the selected patch source; using the full resource.", ex);
-        }
-        await _sourceVerification.WaitAsync(token).ConfigureAwait(false);
-        try
-        {
-            await Task.Run(() =>
-            {
-                Stopwatch elapsed = Stopwatch.StartNew();
-                string name = Path.GetFileName(path);
-                SharedStatic.InstanceLogger.LogInformation(
-                    "[NTE Update] Checking patch source before delta download: {File}, bytes={Bytes}", name, size);
-                long lastProgress = 0, lastLog = 0;
-                progress?.Invoke(0, size);
-                bool valid;
-                try
-                {
-                    valid = verification.Verify(path, size, md5, token, done =>
-                    {
-                        long now = elapsed.ElapsedMilliseconds;
-                        if (done == size || now - lastProgress >= 100)
-                        {
-                            progress?.Invoke(done, size);
-                            lastProgress = now;
-                        }
+        string relative = Path.GetRelativePath(root, output).ToUpperInvariant();
+        string key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(relative)));
+        return NteGameInstaller.ResolveResourcePath(root, $".collapse-nte/update/{appId}/{key}");
+    }
 
-                        if (now - lastLog >= 2000)
-                        {
-                            SharedStatic.InstanceLogger.LogInformation(
-                                "[NTE Update] Checking patch source: {File}, {Done}/{Total} bytes, elapsed={ElapsedMs} ms",
-                                name, done, size, now);
-                            lastLog = now;
-                        }
-                    });
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    throw new NtePatchFallbackException(
-                        "Cannot read the selected patch source; using the full resource.", ex);
-                }
+    // Record each replacement before publishing it so a restart can resume before the manifest is committed.
+    internal void RecordReplacement(NteGameInstaller.DownloadTask target, string temporary)
+    {
+        string path = AppliedPath(target.OutputPath);
+        long written = File.GetLastWriteTimeUtc(temporary).Ticks;
+        bool sameSizeAndTime = NteGameInstaller.HasExpectedSize(target.OutputPath, target.TotalSize) &&
+                               written == File.GetLastWriteTimeUtc(target.OutputPath).Ticks;
+        string record = sameSizeAndTime
+            ? string.Empty
+            : FormattableString.Invariant($"{target.ExpectedMd5}:{target.TotalSize}:{written}");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        NteSharedInstallation.WriteAtomic(path, Encoding.UTF8.GetBytes(record));
+    }
 
-                SharedStatic.InstanceLogger.LogInformation(
-                    "[NTE Update] Patch source checked: {File}, matches={Matches}, elapsed={ElapsedMs} ms", name, valid,
-                    elapsed.ElapsedMilliseconds);
-                if (!valid)
-                    throw new NtePatchFallbackException(
-                        "The selected delta source does not match its official checksum; no delta will be downloaded.");
-            }, token).ConfigureAwait(false);
-        }
-        finally
-        {
-            _sourceVerification.Release();
-        }
+    internal string? AppliedMd5(FileInfo installed)
+    {
+        string path = AppliedPath(installed.FullName);
+        if (!File.Exists(path)) return null;
+        string[] record = File.ReadAllText(path).Split(':');
+        return installed.Exists && record.Length == 3 && NtePatchList.IsMd5(record[0]) &&
+               record[1] == installed.Length.ToString(CultureInfo.InvariantCulture) &&
+               record[2] == installed.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture)
+            ? record[0] : string.Empty;
     }
 
     internal static NteGameInstaller.DownloadTask CacheTask(string path, string md5, long size) => new()
@@ -255,10 +212,22 @@ internal sealed class NteUpdateOperation
     }
 
     internal Task PrepareAsync(CancellationToken token, Action<long, long>? progress = null)
-        => IsDelta
-            ? _context.VerifySourceBeforeDownloadAsync(_sourceCache ?? Target.OutputPath, _route!.SourceMd5,
-                _route.SourceSize, token, progress)
-            : Task.CompletedTask;
+    {
+        token.ThrowIfCancellationRequested();
+        if (IsDelta)
+        {
+            CheckSourceSize(_sourceCache ?? Target.OutputPath);
+            progress?.Invoke(_route!.SourceSize, _route.SourceSize);
+            token.ThrowIfCancellationRequested();
+        }
+        return Task.CompletedTask;
+    }
+
+    private void CheckSourceSize(string source)
+    {
+        if (!NteGameInstaller.HasExpectedSize(source, _route!.SourceSize))
+            throw new NtePatchFallbackException("The selected delta source is missing or has the wrong size.");
+    }
 
     internal async Task DownloadAsync(NteGameInstaller installer, string[] roots, string branch,
         CancellationToken token, Action<long> progress,
@@ -280,7 +249,6 @@ internal sealed class NteUpdateOperation
             return;
         }
 
-        // Hash only this operation's source, and do it before requesting any of its delta payloads.
         await PrepareAsync(token, sourceProgress).ConfigureAwait(false);
         foreach (NteResListEntry resource in _resources)
         {
@@ -325,41 +293,28 @@ internal sealed class NteUpdateOperation
     {
         if (_full)
         {
-            NteGameInstaller.CompleteDownloadedFile(Target.OutputPath + ".tmp", Target.OutputPath, Target.TotalSize,
-                Target.ExpectedMd5, token);
-            _context.Verification.RememberVerified(Target.OutputPath, Target.TotalSize, Target.ExpectedMd5);
+            CompleteTarget(Target.OutputPath + ".tmp", token);
             _context.Release(this);
             return;
         }
 
-        // Transfer verification uses the existing dedicated local worker, before any patch source is opened.
         foreach (NteResListEntry resource in _resources)
         {
             string path = _context.PathFor(resource.Md5, resource.Filesize);
-            if (!_context.Verification.IsVerified(path, resource.Filesize, resource.Md5))
-            {
-                if (File.Exists(path + ".tmp"))
-                {
-                    NteGameInstaller.CompleteDownloadedFile(path + ".tmp", path, resource.Filesize, resource.Md5,
-                        token);
-                    _context.Verification.RememberVerified(path, resource.Filesize, resource.Md5);
-                }
-                else if (!_context.Verification.Verify(path, resource.Filesize, resource.Md5, token,
-                             done => progress(done, resource.Filesize)))
-                    throw new InvalidDataException("The cached delta checksum is invalid; download it again.");
-            }
+            if (NteGameInstaller.HasExpectedSize(path, resource.Filesize)) continue;
+            if (!File.Exists(path + ".tmp"))
+                throw new InvalidDataException("The cached delta is missing or has the wrong size.");
+            NteGameInstaller.CompleteDownloadedFile(path + ".tmp", path, resource.Filesize, null, token);
         }
 
         string source = _sourceCache ?? Target.OutputPath;
-        if (!_context.Verification.Verify(source, _route!.SourceSize, _route.SourceMd5, token,
-                done => progress(done, _route.SourceSize)))
-            throw new NtePatchFallbackException("The selected delta source no longer matches its official checksum.");
+        CheckSourceSize(source);
         List<(string Path, long Size)> produced = [];
-        foreach (NtePatchEntry step in _route.Steps)
+        foreach (NtePatchEntry step in _route!.Steps)
         {
             token.ThrowIfCancellationRequested();
             string target = _context.PathFor(step.NewMd5, step.NewSize);
-            if (!_context.Verification.IsVerified(target, step.NewSize, step.NewMd5))
+            if (!NteGameInstaller.HasExpectedSize(target, step.NewSize))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 string temporary = target + ".tmp";
@@ -374,8 +329,7 @@ internal sealed class NteUpdateOperation
                             diskProgress(TransferSize + ScratchBytes);
                             progress(done, total);
                         });
-                    NteGameInstaller.CompleteDownloadedFile(temporary, target, step.NewSize, step.NewMd5, token);
-                    _context.Verification.RememberVerified(target, step.NewSize, step.NewMd5);
+                    NteGameInstaller.CompleteDownloadedFile(temporary, target, step.NewSize, null, token);
                     produced.Add((target, step.NewSize));
                 }
                 catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or EndOfStreamException)
@@ -423,10 +377,20 @@ internal sealed class NteUpdateOperation
         }
         else File.Move(source, finalTemporary, true);
 
-        NteGameInstaller.CompleteDownloadedFile(finalTemporary, Target.OutputPath, Target.TotalSize, Target.ExpectedMd5,
-            token);
-        _context.Verification.RememberVerified(Target.OutputPath, Target.TotalSize, Target.ExpectedMd5);
+        CompleteTarget(finalTemporary, token);
         _context.Release(this);
+    }
+
+    private void CompleteTarget(string temporary, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (Target.TotalSize == 0 && !File.Exists(temporary))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(temporary)!);
+            using FileStream empty = new(temporary, FileMode.CreateNew);
+        }
+        NteGameInstaller.CompleteDownloadedFile(temporary, Target.OutputPath, Target.TotalSize, null, token,
+            () => _context.RecordReplacement(Target, temporary));
     }
 
     internal bool UseFullDownload()

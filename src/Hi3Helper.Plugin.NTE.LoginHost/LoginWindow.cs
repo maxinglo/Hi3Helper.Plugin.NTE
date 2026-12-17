@@ -82,7 +82,7 @@ internal sealed partial class LoginWindow : Window
     private ProbeAuthenticationClient? client;
     private Func<ProbeIdentityEnvelope, ProbeIdentityEnvelope, CancellationToken, Task>? deliver;
     private TaskCompletionSource<bool>? completion;
-    private TaskCompletionSource? failureCompletion;
+    private TaskCompletionSource<bool>? failureCompletion;
     private WelcomeToast? welcome;
     private bool automaticResumeInProgress;
     private bool cardSizeQueued;
@@ -115,7 +115,7 @@ internal sealed partial class LoginWindow : Window
         heading.Children.Add(subtitle);
         content.Children.Add(heading);
         Button cancel = closeLogin;
-        cancel.Content = "×";
+        cancel.Content = "脳";
         cancel.Width = cancel.Height = 24;
         cancel.HorizontalAlignment = HorizontalAlignment.Right;
         cancel.VerticalAlignment = VerticalAlignment.Top;
@@ -131,7 +131,7 @@ internal sealed partial class LoginWindow : Window
                 return;
             }
 
-            if (failureCompletion != null) failureCompletion.TrySetResult();
+            if (failureCompletion != null) failureCompletion.TrySetResult(false);
             else CancelFlow();
         };
         content.Children.Add(cancel);
@@ -214,7 +214,7 @@ internal sealed partial class LoginWindow : Window
         ConfigureSmsCooldown();
         login.Click += async (_, _) =>
         {
-            if (failureCompletion != null) failureCompletion.TrySetResult();
+            if (failureCompletion != null) failureCompletion.TrySetResult(false);
             else if (helpOpen) AcknowledgeNotice();
             else if (!initialized && !preview) await InitializeLoginAsync();
             else if (localMode && selectedAccount == null) await SwitchModeAsync(false);
@@ -237,7 +237,7 @@ internal sealed partial class LoginWindow : Window
             {
                 e.Cancel = true;
                 if (MandatoryNotice || noticeConfirmation) return;
-                if (failureCompletion != null) failureCompletion.TrySetResult();
+                if (failureCompletion != null) failureCompletion.TrySetResult(false);
                 else CancelFlow();
             }
         };
@@ -284,7 +284,11 @@ internal sealed partial class LoginWindow : Window
         officialLauncher.MinHeight = 36;
         officialLauncher.IsVisible = false;
         AutomationProperties.SetAutomationId(officialLauncher, "official-launcher");
-        officialLauncher.Click += (_, _) => ChooseOfficialLauncher();
+        officialLauncher.Click += (_, _) =>
+        {
+            if (failureCompletion != null) failureCompletion.TrySetResult(true);
+            else ChooseOfficialLauncher();
+        };
         footer.Children.Add(officialLauncher);
         ShowForm();
         ApplyClockTheme();
@@ -1135,7 +1139,19 @@ internal sealed partial class LoginWindow : Window
             Math.Clamp((corner.Value.Y - origin.Value.Y) / Bounds.Height, .0001, 1 - y), RelativeUnit.Relative);
     }
 
-    internal Task ShowFailureAsync(string text)
+    internal nint NativeHandle => handle;
+
+    internal async Task ShowBilibiliFailureAsync(string text, CancellationToken token)
+    {
+        try { await ShowFailureAsync(text, showStartupHint: false).WaitAsync(token); }
+        finally
+        {
+            failureCompletion = null;
+            HidePresented();
+        }
+    }
+
+    internal Task<bool> ShowFailureAsync(string text, bool showStartupHint = true, bool offerOfficialLauncher = false)
     {
         requested = false;
         HidePresented();
@@ -1145,10 +1161,13 @@ internal sealed partial class LoginWindow : Window
         modeRail.IsVisible = status.IsVisible = false;
         title.Text = Localization.LoginText.Get("ComponentUnavailable");
         subtitle.Text = Localization.LoginText.Get("CheckStartup");
-        subtitle.IsVisible = true;
+        subtitle.IsVisible = showStartupHint;
         failureCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         login.Content = Localization.LoginText.Get("Close");
-        otherMainlandAccount.IsVisible = officialLauncher.IsVisible = false;
+        footer.IsVisible = login.IsVisible = closeLogin.IsVisible = true;
+        otherMainlandAccount.IsVisible = false;
+        officialLauncher.IsVisible = offerOfficialLauncher;
+        if (offerOfficialLauncher) officialLauncher.Content = Localization.LoginText.Get("UseOfficialLauncher");
         login.IsEnabled = true;
         view.Width = SceneWidth;
         view.Height = SceneHeight;

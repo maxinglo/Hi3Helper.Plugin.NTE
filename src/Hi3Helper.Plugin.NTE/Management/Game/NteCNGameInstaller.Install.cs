@@ -9,6 +9,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Linq;
+using Nte.Login;
 
 namespace Hi3Helper.Plugin.NTE.Management.Game;
 
@@ -21,11 +22,44 @@ internal partial class NteGameInstaller
     /// <summary>并行下载数</summary>
     private const int MaxParallelDownloads = 4;
 
+    private async Task<bool> TryInstallMainlandLauncherAsync(InstallProgressDelegate? progress,
+        InstallProgressStateDelegate? state, CancellationToken token)
+    {
+        NteGameManager manager = (NteGameManager)GameManager;
+        if (!manager.TryGetLauncherOnlyPath(out string? root)) return false;
+        using FileStream operation = NteGameOperation.Acquire(root);
+        NteOfficialPatcherState.EnsureOfficialLauncherClosed(root, manager.Region);
+        NteSharedInstallation.EnsureGamesClosed(root);
+        await InstallOfficialLauncherAsync(root, manager.Region, progress, state, token).ConfigureAwait(false);
+        if (manager.NeedsMainlandLauncher(root))
+            throw new InvalidDataException("The official inventory did not install all required channel launcher files.");
+        manager.LoadConfig();
+        manager.PreserveVersionAfterLauncherInstall();
+        state?.Invoke(InstallProgressState.Completed);
+        return true;
+    }
+
+    private Task InstallOfficialLauncherAsync(string root, NteRegionConfig region, InstallProgressDelegate? progress,
+        InstallProgressStateDelegate? state, CancellationToken token)
+    {
+        state?.Invoke(InstallProgressState.Download);
+        return new NteOfficialLauncherInstaller(_downloadHttpClient).InstallAsync(root, region,
+            (done, total, count, all) =>
+            {
+                InstallProgress value = new()
+                {
+                    DownloadedBytes = done, TotalBytesToDownload = total, DownloadedCount = count,
+                    TotalCountToDownload = all
+                };
+                progress?.Invoke(in value);
+            }, token);
+    }
+
     /// <summary>
     /// 执行完整的安装流程。
     /// 1. 下载所有直接资源文件（<Res>）
     /// 2. 下载 Pak 归档并提取其中的 Entry
-    /// 3. 验证 MD5
+    /// 3. 验证字节数，仅在手动修复时计算资源 MD5
     /// </summary>
     private async Task RunInstallAsync(
         InstallProgressDelegate? progressDelegate,
@@ -62,14 +96,14 @@ internal partial class NteGameInstaller
             return;
         }
 
-        NteRegionConfig? installedRegion = NteConfigProvider.DetectInstalledRegion(gamePath);
-        if (installedRegion != null && installedRegion.AppId != mgr.AppId)
+        if (!mgr.IsGamePathCompatible(gamePath))
             throw new InvalidDataException(
                 "This game directory belongs to a different NTE region. Select a separate installation directory.");
         if (preload == null)
         {
             NteOfficialPatcherState.EnsureOfficialLauncherClosed(gamePath, mgr.Region);
-            if (NteSharedInstallation.Load(gamePath) != null) NteSharedInstallation.EnsureGamesClosed(gamePath);
+            if (!mgr.Region.IsOverseas || NteSharedInstallation.Load(gamePath) != null)
+                NteSharedInstallation.EnsureGamesClosed(gamePath);
         }
 
         string[] cdnBaseUrls = mgr.GameResBaseUrls;
@@ -80,7 +114,7 @@ internal partial class NteGameInstaller
         // Build the complete target list separately from the unfinished work.
         progressStateDelegate?.Invoke(InstallProgressState.Preparing);
         List<DownloadTask> allTasks = preload == null
-            ? BuildDownloadTasks(resListParser, gamePath, false, false, token)
+            ? BuildDownloadTasks(resListParser, gamePath, token)
             : BuildPreloadTasks(preload, _cachedResList!, gamePath, mgr.AppId, token);
         if (repairPaths != null) allTasks.RemoveAll(task => !repairPaths.Contains(task.OutputPath));
         long lastPreparation = 0, lastPreparationFile = 0;
@@ -103,28 +137,25 @@ internal partial class NteGameInstaller
             ReportPerFileProgress(done, total);
         }
 
-        if (preload == null && (installerKind != GameInstallerKind.Update || repairPaths != null))
+        bool ordinaryUpdate = preload == null && repairPaths == null &&
+                              (installerKind == GameInstallerKind.Update || _installedResList != null);
+        if (preload == null && !ordinaryUpdate)
             await Task.Factory.StartNew(
-                () => RestorePreloadedFiles(allTasks, gamePath, mgr.AppId, token, Preparing, PreparingFile), token,
+                () => RestorePreloadedFiles(allTasks, gamePath, mgr.AppId, repairPaths != null, token,
+                    Preparing, PreparingFile), token,
                 TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
 
-        bool ordinaryUpdate = preload == null && installerKind == GameInstallerKind.Update && repairPaths == null;
         SharedStatic.InstanceLogger.LogInformation(
             "[NTE Update] Preparing {Files} manifest entries; ordinary update planning reads metadata only.",
             allTasks.Count);
         List<DownloadTask> downloadTasks = ordinaryUpdate
             ? await Task.Factory.StartNew(() => BuildUpdateTasks(allTasks, gamePath, mgr.AppId, token), token,
                 TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false)
-            : preload != null
-                ? await Task.Factory.StartNew(() => FindMissingPreloadTasks(allTasks, token, Preparing, PreparingFile),
+            : repairPaths != null
+                ? allTasks
+                : await Task.Factory.StartNew(() => FindMissingResourceTasks(allTasks, token, Preparing, PreparingFile),
                     token,
-                    TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false)
-                : repairPaths != null
-                    ? allTasks
-                    : await Task.Factory.StartNew(() =>
-                            BuildDownloadTasks(resListParser, gamePath, true, true, token, _installedResList,
-                                Preparing, _verificationCache, PreparingFile), token,
-                        TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
+                    TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
         if (ordinaryUpdate) allTasks = downloadTasks;
         downloadTasks.Sort((left, right) => right.TotalSize.CompareTo(left.TotalSize));
         List<NteDownloadJob> jobs = downloadTasks.Select(task => new NteDownloadJob(task)).ToList();
@@ -320,8 +351,8 @@ internal partial class NteGameInstaller
                     File.Create(temporary).Dispose();
                 }
 
-                CompleteDownloadedFile(temporary, file.OutputPath, file.TotalSize, file.ExpectedMd5, localToken);
-                _verificationCache.RememberVerified(file.OutputPath, file.TotalSize, file.ExpectedMd5);
+                CompleteDownloadedFile(temporary, file.OutputPath, file.TotalSize,
+                    repairPaths != null ? file.ExpectedMd5 : null, localToken);
             }
             finally
             {
@@ -389,27 +420,17 @@ internal partial class NteGameInstaller
             return;
         }
 
-        if (mgr.Region.IsTaiwan)
-        {
-            progressStateDelegate?.Invoke(InstallProgressState.Download);
-            await new NteOfficialLauncherInstaller(_downloadHttpClient).InstallAsync(gamePath, mgr.Region,
-                (done, total, count, all) =>
-                {
-                    InstallProgress value = new()
-                    {
-                        DownloadedBytes = done, TotalBytesToDownload = total, DownloadedCount = count,
-                        TotalCountToDownload = all
-                    };
-                    progressDelegate?.Invoke(in value);
-                }, token).ConfigureAwait(false);
-        }
+        if (mgr.Region.IsTaiwan || mgr.Region.IsBilibili ||
+            mgr.Region.HostRegion == NteHostRegion.CN && NteRegionDefinition.IsStockBilibili(gamePath))
+            await InstallOfficialLauncherAsync(gamePath, mgr.Region, progressDelegate, progressStateDelegate, token)
+                .ConfigureAwait(false);
 
         // 保存版本信息
         if (originalManifest != null && selectedManifest != null && releaseXml != null)
-            NteOfficialPatcherState.Commit(gamePath, branchName, mgr.AppId, releaseXml,
+            NteOfficialPatcherState.Commit(gamePath, branchName, mgr.Region, releaseXml,
                 originalManifest, selectedManifest, token);
         if (selectedManifest != null) NteInstalledManifest.Save(gamePath, mgr.Region, selectedManifest);
-        GameManager.SetCurrentGameVersion(in targetVersion);
+        mgr.RecordInstalledVersion(in targetVersion);
         GameManager.SaveConfig();
         if (selectedManifest != null && releaseXml != null)
             NteSharedInstallation.RecordUpdate(gamePath, mgr.Region, branchName, releaseXml,
@@ -425,100 +446,16 @@ internal partial class NteGameInstaller
             "[NteCNInstaller::RunInstallAsync] Installation completed. Version set to {Ver}", targetVersion);
     }
 
-    /// <summary>
-    /// 检查文件是否已经存在且大小正确。
-    /// </summary>
-    private static bool IsFileAlreadyValid(DownloadTask task, bool verifyIntegrity,
-        CancellationToken token, NteFileVerificationCache? cache = null, Action<long>? progress = null)
+    internal static List<DownloadTask> BuildDownloadTasks(NteResListParser resList, string gamePath,
+        CancellationToken token)
     {
-        if (!File.Exists(task.OutputPath))
-            return false;
-
-        try
-        {
-            FileInfo fi = new(task.OutputPath);
-            if (fi.Length != task.TotalSize)
-                return false;
-
-            if (!verifyIntegrity || string.IsNullOrWhiteSpace(task.ExpectedMd5))
-                return true;
-
-            return (cache ?? new NteFileVerificationCache()).Verify(task.OutputPath, task.TotalSize,
-                task.ExpectedMd5, token, progress);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// 计算已下载文件的总大小。
-    /// </summary>
-    internal static List<DownloadTask> BuildDownloadTasks(
-        NteResListParser resList,
-        string gamePath,
-        bool onlyMissing,
-        bool verifyIntegrity,
-        CancellationToken token,
-        NteResListParser? installedResList = null,
-        InstallProgressDelegate? verificationProgress = null,
-        NteFileVerificationCache? verificationCache = null,
-        Action<long, long>? perFileProgress = null)
-    {
+        token.ThrowIfCancellationRequested();
         List<DownloadTask> downloadTasks = [];
-
         AddDirectResourceTasks(downloadTasks, resList.Resources, gamePath);
         AddPakEntryTasks(downloadTasks, resList.Paks, gamePath);
         AddDirectResourceTasks(downloadTasks, resList.BaseVersionResources, gamePath);
         AddPakEntryTasks(downloadTasks, resList.BaseVersionPaks, gamePath);
-
-        if (!onlyMissing)
-            return downloadTasks;
-
-        Dictionary<string, (long Size, string Md5)> installed = new(StringComparer.OrdinalIgnoreCase);
-        if (installedResList != null)
-        {
-            List<DownloadTask> previous = BuildDownloadTasks(installedResList, gamePath, false, false, token);
-            foreach (DownloadTask task in previous) installed[task.OutputPath] = (task.TotalSize, task.ExpectedMd5);
-        }
-
-        InstallProgress progress = new()
-        {
-            TotalCountToDownload = downloadTasks.Count,
-            TotalStateToComplete = downloadTasks.Count, TotalBytesToDownload = CalculateTotalBytes(downloadTasks)
-        };
-        List<DownloadTask> pendingTasks = [];
-        foreach (DownloadTask task in downloadTasks)
-        {
-            token.ThrowIfCancellationRequested();
-            bool unchanged = installed.TryGetValue(task.OutputPath, out var prior) &&
-                             prior.Size == task.TotalSize &&
-                             prior.Md5.Equals(task.ExpectedMd5, StringComparison.OrdinalIgnoreCase);
-            perFileProgress?.Invoke(0, task.TotalSize);
-            long beforeBytes = progress.DownloadedBytes;
-
-            void ReportHash(long bytes)
-            {
-                InstallProgress snapshot = progress;
-                snapshot.DownloadedBytes = beforeBytes + Math.Min(bytes, task.TotalSize);
-                perFileProgress?.Invoke(Math.Min(bytes, task.TotalSize), task.TotalSize);
-                verificationProgress?.Invoke(in snapshot);
-            }
-
-            // Size queries only estimate changed entries. Hashing belongs to the cancellable, visible update phase.
-            bool estimateChanged = !verifyIntegrity && installedResList != null && !unchanged;
-            if (estimateChanged || !IsFileAlreadyValid(task, verifyIntegrity && !unchanged, token,
-                    verificationCache, ReportHash))
-                pendingTasks.Add(task);
-            progress.DownloadedBytes += task.TotalSize;
-            progress.DownloadedCount++;
-            progress.StateCount++;
-            perFileProgress?.Invoke(task.TotalSize, task.TotalSize);
-            verificationProgress?.Invoke(in progress);
-        }
-
-        return pendingTasks;
+        return downloadTasks;
     }
 
     private static void AddDirectResourceTasks(List<DownloadTask> downloadTasks, IEnumerable<NteResListEntry> resources,
@@ -577,15 +514,13 @@ internal partial class NteGameInstaller
         return total;
     }
 
-    internal long CalculateDownloadedBytes(IEnumerable<DownloadTask> downloadTasks, bool includeCompletedFiles = true)
+    internal static long CalculateDownloadedBytes(IEnumerable<DownloadTask> downloadTasks)
     {
         long total = 0;
 
         foreach (DownloadTask task in downloadTasks)
         {
-            bool complete = File.Exists(task.OutputPath) && new FileInfo(task.OutputPath).Length == task.TotalSize &&
-                            (includeCompletedFiles ||
-                             _verificationCache.IsVerified(task.OutputPath, task.TotalSize, task.ExpectedMd5));
+            bool complete = HasExpectedSize(task.OutputPath, task.TotalSize);
             total += complete ? task.TotalSize : NteDownloadSpace.Capture(task).ResumableBytes;
         }
 
