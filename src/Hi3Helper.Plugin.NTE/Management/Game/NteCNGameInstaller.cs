@@ -121,12 +121,16 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
 
         // A local resource list remains usable when only the displayed version marker was rolled back.
         _installedResList = null;
+        _cleanupBasis = null;
         GameManager.GetCurrentGameVersion(out GameVersion installedVersion);
         if (!string.IsNullOrEmpty(currentPath) && installedVersion != GameVersion.Empty && installedVersion <= apiVer)
         {
             _installedResList = await NteInstalledManifest
                 .LoadAsync(currentPath, mgr.Region, installedVersion, apiVer, token)
                 .ConfigureAwait(false);
+            if (_installedResList != null && !string.IsNullOrWhiteSpace(releaseHash) &&
+                GameVersion.TryParse(_installedResList.Version, out GameVersion basis) && basis < apiVer)
+                _cleanupBasis = (Path.GetFullPath(currentPath), _installedResList);
             if (_installedResList == null && installedVersion == apiVer) _installedResList = _cachedResList;
             try
             {
@@ -194,10 +198,10 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
             {
                 var plan = BuildUpdateTasks(BuildDownloadTasks(_cachedResList, gamePath, token),
                     gamePath, ((NteGameManager)GameManager).AppId, token);
-                return gameInstallerKind == UpdateDiskSpace
-                    ? NteDownloadSpace.RequiredFreeBytes(plan.Select(NteDownloadSpace.Capture),
-                        NteDownloadScheduler.ReserveBytes)
-                    : CalculateTotalBytes(plan);
+                if (gameInstallerKind != UpdateDiskSpace) return CalculateTotalBytes(plan);
+                long required = NteDownloadSpace.RequiredFreeBytes(plan.Select(NteDownloadSpace.Capture),
+                    NteDownloadScheduler.ReserveBytes);
+                return PlanObsoleteFiles(gamePath, token).RequiredBeforeCleanup(required);
             }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
         }
 
