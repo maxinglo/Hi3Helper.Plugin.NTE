@@ -37,6 +37,8 @@ public partial class Exports
                 return false;
             }
             string root = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(executable)!, "../../../../.."));
+            if (File.Exists(Path.Combine(root, NteProfileStorage.Journal)))
+                throw new IOException("Recover the interrupted resource profile switch before starting the game.");
             NteHostRegion region = NteHostRegion.CN;
             bool? officialLauncher = null;
             bool offerShortcuts = false;

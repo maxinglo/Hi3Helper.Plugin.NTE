@@ -70,6 +70,7 @@ internal partial class NteGameInstaller
         bool operationHeld = false,
         NtePreloadPlan? preload = null)
     {
+        if (!HasCurrentManifest()) throw new InvalidOperationException("The active resource profile has changed.");
         NteResListParser? resListParser = preload?.Manifest ?? _cachedResList;
         if (resListParser == null)
             throw new InvalidOperationException("Resource list not initialized. Call InitAsync first.");
@@ -369,6 +370,9 @@ internal partial class NteGameInstaller
         {
             lock (progressLock)
             {
+                if (_profileSource != null && job.File.UpdateOperation is { } completed)
+                    File.AppendAllText(NteSharedInstallation.ManagedPath(gamePath, NteProfileStorage.ProgressFile),
+                        NteProfileStorage.CompletionStamp(completed.Target) + "\n");
                 ReportBytes(job, job.File.TotalSize);
                 downloadedCount++;
                 PublishProgress(true);
@@ -423,13 +427,14 @@ internal partial class NteGameInstaller
             return;
         }
 
-        if (mgr.Region.IsTaiwan || mgr.Region.IsBilibili ||
-            mgr.Region.HostRegion == NteHostRegion.CN && NteRegionDefinition.IsStockBilibili(gamePath))
+        if (_profileSource == null && (mgr.Region.IsTaiwan || mgr.Region.IsBilibili ||
+            mgr.Region.HostRegion == NteHostRegion.CN && NteRegionDefinition.IsStockBilibili(gamePath)))
             await InstallOfficialLauncherAsync(gamePath, mgr.Region, progressDelegate, progressStateDelegate, token)
                 .ConfigureAwait(false);
 
         obsolete?.Finish(token);
 
+        if (!HasCurrentManifest()) throw new InvalidOperationException("Resource profile changed during installation.");
         // 保存版本信息
         if (originalManifest != null && selectedManifest != null && releaseXml != null)
             NteOfficialPatcherState.Commit(gamePath, branchName, mgr.Region, releaseXml,

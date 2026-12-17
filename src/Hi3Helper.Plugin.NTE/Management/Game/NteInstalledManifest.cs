@@ -16,7 +16,8 @@ namespace Hi3Helper.Plugin.NTE.Management.Game;
 internal static class NteInstalledManifest
 {
     internal static string PathFor(string root, NteRegionConfig region)
-        => NteSharedInstallation.ManagedPath(root, ".collapse-nte/installed/" + region.AppId + "/ResList.xml");
+        => NteSharedInstallation.ManagedPath(root, ".collapse-nte/installed/" + region.AppId +
+            (region.ResourceDirectory == null ? "" : "/" + region.ResourceDirectory) + "/ResList.xml");
 
     internal static void Save(string root, NteRegionConfig region, byte[] manifest)
         => NteSharedInstallation.WriteAtomic(PathFor(root, region), manifest);

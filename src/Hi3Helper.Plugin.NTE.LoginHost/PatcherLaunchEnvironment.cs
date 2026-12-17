@@ -24,6 +24,11 @@ internal static class PatcherLaunchEnvironment
         string launcher = Path.Combine(Path.GetFullPath(gameRoot), launcherDirectoryName);
         string config = Path.Combine(launcher, "ResFilesM", applicationId, "PatcherConfig");
         string userData = Path.Combine(launcher, "UserData");
+        string? profile = NteRegionDefinition.ReadResourceProfile(gameRoot, launcherDirectoryName, applicationId);
+        if (profile != null && NteRegionDefinition.ValidResourceProfile(profile) &&
+            File.Exists(Path.Combine(config, profile, "PatcherConfig.json")) &&
+            File.Exists(Path.Combine(config, profile, "PatcherPath.json")))
+            config = Path.Combine(config, profile);
         string configFile = Path.Combine(config, "PatcherConfig.json");
         if (!Directory.Exists(userData) || !File.Exists(Path.Combine(config, "PatcherPath.json")) ||
             !File.Exists(configFile))

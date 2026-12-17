@@ -84,10 +84,10 @@ internal sealed class GameLoginHost(NteHostLaunchOptions options, LoginWindow wi
         foreach (string absent in new[] { "ArcGameAppId", "GameVersion", "_PATCHER_RES_VERSION_" })
             start.Environment.Remove(absent);
         start.Environment["_PATCHER_RES_PATH_"] = root;
-        start.Environment["_PATCHER_SDK_PATH_"] = Path.Combine(root, NteRegionDefinition.CnLauncherDirectory, NteRegionDefinition.PatcherSdkRelativePath);
+        start.Environment["_PATCHER_SDK_PATH_"] = NteRegionDefinition.From(options.Region).InstalledSdkPath(root);
         // Only use paths from a matching installed configuration; fall back to
         // the previous two-path launch when it is absent or unrecognized.
-        PatcherLaunchEnvironment.TryApply(start.Environment, root, context.ApplicationId);
+        PatcherLaunchEnvironment.TryApply(start.Environment, root, context.ApplicationId, Path.GetFileName(launcherDirectory));
         foreach (string flag in new[] { "wmgplaunch", "ArcGameMobileSdkType", "ArcGameMsgSkipFlag" }) start.Environment[flag] = "1";
         start.Environment["GamePlatformPath"] = launcherDirectory;
         // Native SDK logging is isolated and removed after client exit. Raw

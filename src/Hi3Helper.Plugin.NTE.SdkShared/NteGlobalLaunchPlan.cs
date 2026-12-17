@@ -109,7 +109,7 @@ internal sealed record NteOverseasLaunchPlan(string GameRoot, string GameExecuta
         start.Environment["ArcGameSDKSharePath"] = Path.Combine(platform, "WPGameClientSDK");
         start.Environment["GamePlatformPath"] = platform;
         start.Environment["_PATCHER_RES_PATH_"] = GameRoot;
-        start.Environment["_PATCHER_SDK_PATH_"] = Path.Combine(GameRoot, region.LauncherDirectory, NteRegionDefinition.PatcherSdkRelativePath);
+        start.Environment["_PATCHER_SDK_PATH_"] = region.Installation.InstalledSdkPath(GameRoot);
         // The game reads these public selectors during its first SDK calls,
         // before the pipe has delivered the channel configuration.
         start.Environment["channelId"] = "4";
