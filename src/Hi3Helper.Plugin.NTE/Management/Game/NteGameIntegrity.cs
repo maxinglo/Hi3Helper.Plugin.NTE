@@ -15,6 +15,7 @@ internal sealed record NteIntegrityIssue(string Path, string Reason, long Expect
 
 internal sealed class NteIntegrityReport
 {
+    internal NteResListParser? Source { get; init; }
     public int SchemaVersion { get; init; } = 1;
     public required string GameRoot { get; init; }
     public required string Version { get; init; }
@@ -50,7 +51,7 @@ internal static class NteGameIntegrity
             foreach (char character in file.ExpectedMd5)
                 if (!char.IsAsciiHexDigit(character)) throw new InvalidDataException("Invalid manifest MD5.");
         }
-        NteIntegrityReport report = new() { GameRoot = root, Version = manifest.Version,
+        NteIntegrityReport report = new() { Source = manifest, GameRoot = root, Version = manifest.Version,
             TotalFiles = files.Count, TotalBytes = manifest.GetTotalExtractedSize() };
         long processed = 0;
         byte[] buffer = ArrayPool<byte>.Shared.Rent(1024 * 1024);

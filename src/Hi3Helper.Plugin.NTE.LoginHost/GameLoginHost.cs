@@ -56,7 +56,7 @@ internal sealed class GameLoginHost(NteHostLaunchOptions options, LoginWindow wi
         foreach (string absent in new[] { "ArcGameAppId", "GameVersion", "_PATCHER_RES_VERSION_" })
             start.Environment.Remove(absent);
         start.Environment["_PATCHER_RES_PATH_"] = root;
-        start.Environment["_PATCHER_SDK_PATH_"] = Path.Combine(root, NteRegionDefinition.CN.LauncherDirectory, NteRegionDefinition.PatcherSdkRelativePath);
+        start.Environment["_PATCHER_SDK_PATH_"] = NteRegionDefinition.CN.InstalledSdkPath(root);
         // Only use paths from a matching installed configuration; fall back to
         // the previous two-path launch when it is absent or unrecognized.
         PatcherLaunchEnvironment.TryApply(start.Environment, root, context.ApplicationId);

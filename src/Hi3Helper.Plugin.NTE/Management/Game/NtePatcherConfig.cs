@@ -21,6 +21,10 @@ internal sealed record NtePatcherConfig(string BranchName, string AppId, string[
     private string Referer => NteConfigProvider.GetRegion(AppId).ZoneHomePageUrl;
 
     internal static async Task<NtePatcherConfig> DiscoverAsync(HttpClient httpClient, CancellationToken token, NteRegionConfig? region = null)
+        => (await DiscoverCatalogAsync(httpClient, token, region).ConfigureAwait(false)).Default;
+
+    internal static async Task<NteResourceCatalog> DiscoverCatalogAsync(HttpClient httpClient, CancellationToken token,
+        NteRegionConfig? region = null, NteResourceCatalog? previous = null)
     {
         region ??= NteConfigProvider.CN;
         NteLauncherResourceClient client = new(httpClient, region.ZoneHomePageUrl, NteLauncherResourceClient.MetadataTimeout);
@@ -34,8 +38,16 @@ internal sealed record NtePatcherConfig(string BranchName, string AppId, string[
             throw new InvalidDataException("Official launcher manifest has no patcher configuration for " + region.ProfileName + ".");
         SharedStatic.InstanceLogger.LogInformation("[NTE Metadata] Reading the active patcher branch");
         NtePatcherConfig result = Parse(await client.ReadTextAsync(manifest.GetArchiveUrl(path), token).ConfigureAwait(false), region.AppId);
-        return result with { ResourceUrls = result.ResourceUrls.OrderByDescending(url =>
+        result = result with { ResourceUrls = result.ResourceUrls.OrderByDescending(url =>
             new Uri(url).Host.Equals(client.LastSuccessfulHost, StringComparison.OrdinalIgnoreCase)).ToArray() };
+        if (!manifest.TryFindPathBySuffix("/" + region.AppId + "/ClientConfig/GameListConfig.json", out string list))
+            return new(result, []);
+
+        string? checksum = manifest.Files.FirstOrDefault(file => file.Path == list)?.Md5;
+        if (checksum != null && previous?.Checksum == checksum && previous.Default.AppId == region.AppId)
+            return previous with { Default = result };
+        string json = await client.ReadTextAsync(manifest.GetArchiveUrl(list), token).ConfigureAwait(false);
+        return NteResourceCatalog.Parse(result, json) with { Checksum = checksum };
     }
 
     internal static NtePatcherConfig Parse(string json, string expectedAppId = Nte.Login.NteRegionDefinition.CnAppId)

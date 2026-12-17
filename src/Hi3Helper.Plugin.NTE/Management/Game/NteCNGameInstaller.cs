@@ -30,12 +30,22 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
 
     /// <summary>缓存的资源清单</summary>
     private NteResListParser? _cachedResList;
+    private NteGameManager.ReleaseIdentity? _manifestRelease;
+
+    private bool HasCurrentManifest()
+    {
+        if (_cachedResList == null || _manifestRelease == null || GameManager is not NteGameManager manager ||
+            manager.CurrentRelease != _manifestRelease) return false;
+        string? selected = NteResourceCatalog.ReadSelection(_manifestRelease.Root, manager.Region);
+        return selected == null || selected.Equals(_manifestRelease.Profile, StringComparison.OrdinalIgnoreCase);
+    }
 
     private byte[]? _originalRemoteManifest;
     private byte[]? _selectedManifest;
     private NteResListParser? _installedResList;
     private NtePatchList _releasePatches = new();
     private NtePreloadPlan? _preloadPlan;
+    private string? _preloadXml;
     private readonly NteFileVerificationCache _verificationCache = new();
     internal int VerificationHashReads => _verificationCache.HashReads;
     internal TimeSpan MetadataRequestTimeout { get; set; } = NteLauncherResourceClient.MetadataTimeout;
@@ -49,16 +59,15 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
 
     private async Task EnsureActiveManifestAsync(CancellationToken token)
     {
-        GameManager.GetApiGameVersion(out GameVersion api);
-        if (_cachedResList == null || api != GameVersion.Empty && _cachedResList.Version != api.ToString())
-            if (await InitAsync(token).ConfigureAwait(false) != 0)
-                throw new InvalidOperationException("Cannot resolve the official resource manifest.");
+        if (!HasCurrentManifest() && await InitAsync(token).ConfigureAwait(false) != 0)
+            throw new InvalidOperationException("Cannot resolve the official resource manifest.");
     }
 
     internal Task RepairFilesAsync(NteIntegrityReport report, InstallProgressDelegate? progress,
         InstallProgressStateDelegate? state, CancellationToken token)
     {
-        if (!report.Completed || _cachedResList == null || report.Version != _cachedResList.Version)
+        if (!report.Completed || !HasCurrentManifest() || !ReferenceEquals(report.Source, _cachedResList) ||
+            !string.Equals(report.GameRoot, Path.GetFullPath(EnsureAndGetGamePath()), StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Repair requires a completed check of the active resource manifest.");
         HashSet<string> paths = new(StringComparer.OrdinalIgnoreCase);
         foreach (NteIntegrityIssue issue in report.Issues)
@@ -74,8 +83,10 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
     /// </summary>
     protected override async Task<int> InitAsync(CancellationToken token)
     {
+        _manifestRelease = null;
         _cachedResList = null;
         _preloadPlan = null;
+        _preloadXml = null;
         _releasePatches = new();
         SharedStatic.InstanceLogger.LogDebug("[NteCNInstaller::InitAsync] Starting initialization...");
 
@@ -91,6 +102,7 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
             return mgrResult;
         }
 
+        var release = mgr.CurrentRelease ?? throw new InvalidOperationException("Missing active release.");
         GameManager.GetApiGameVersion(out GameVersion apiVer);
         string gameVersion = apiVer.ToString();
         string branchName = mgr.BranchName;
@@ -103,7 +115,8 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         byte[] resListXmlBytes = archive.Manifest;
         string? releaseHash = NteOfficialPatcherState.ParseXml(mgr.ReleaseConfigXml!)
             .SelectSingleNode("config/Extra/listHash")?.InnerText;
-        if (!string.IsNullOrWhiteSpace(releaseHash)) NtePatchList.ValidateHash(resListXmlBytes, releaseHash);
+        if (mgr.ActiveProfile != null || !string.IsNullOrWhiteSpace(releaseHash))
+            NtePatchList.ValidateHash(resListXmlBytes, releaseHash);
         _releasePatches = NtePatchList.Parse(archive.Patches, mgr.ReleaseConfigXml);
 
         // 解析资源清单
@@ -154,6 +167,8 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
             _cachedResList.BaseVersionPaks.Count,
             _cachedResList.GetTotalInstallSize() / 1024.0 / 1024.0 / 1024.0);
 
+        if (release != mgr.CurrentRelease) throw new InvalidOperationException("Resource profile changed during initialization.");
+        _manifestRelease = release;
         return 0;
     }
 
@@ -239,8 +254,7 @@ internal partial class NteGameInstaller(IGameManager gameManager, HttpClient? do
         InstallProgressStateDelegate? progressStateDelegate,
         CancellationToken token)
     {
-        if (_cachedResList == null)
-            await InitAsync(token).ConfigureAwait(false);
+        await EnsureActiveManifestAsync(token).ConfigureAwait(false);
 
         await RunInstallAsync(progressDelegate, progressStateDelegate, GameInstallerKind.Install, token)
             .ConfigureAwait(false);

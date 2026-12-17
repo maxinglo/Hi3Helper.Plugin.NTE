@@ -36,6 +36,7 @@ internal partial class NteGameInstaller
         bool operationHeld = false,
         NtePreloadPlan? preload = null)
     {
+        if (!HasCurrentManifest()) throw new InvalidOperationException("The active resource profile has changed.");
         NteResListParser? resListParser = preload?.Manifest ?? _cachedResList;
         if (resListParser == null)
             throw new InvalidOperationException("Resource list not initialized. Call InitAsync first.");
@@ -404,10 +405,11 @@ internal partial class NteGameInstaller
                 }, token).ConfigureAwait(false);
         }
 
+        if (!HasCurrentManifest()) throw new InvalidOperationException("Resource profile changed during installation.");
         // 保存版本信息
         if (originalManifest != null && selectedManifest != null && releaseXml != null)
             NteOfficialPatcherState.Commit(gamePath, branchName, mgr.AppId, releaseXml,
-                originalManifest, selectedManifest, token);
+                originalManifest, selectedManifest, token, selectedRegion: mgr.Region);
         if (selectedManifest != null) NteInstalledManifest.Save(gamePath, mgr.Region, selectedManifest);
         GameManager.SetCurrentGameVersion(in targetVersion);
         GameManager.SaveConfig();

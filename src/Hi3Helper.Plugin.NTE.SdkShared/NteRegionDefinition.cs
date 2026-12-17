@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 
 namespace Nte.Login;
 
@@ -39,5 +40,46 @@ internal sealed class NteRegionDefinition
         CnLauncherDirectory => CN, GlobalLauncherDirectory => Global, TaiwanLauncherDirectory => Taiwan,
         _ => throw new ArgumentException("Unknown NTE launcher directory.", nameof(directory))
     };
+    internal static string? ReadResourceProfile(string? root, string launcher, string appId)
+    {
+        if (string.IsNullOrWhiteSpace(root)) return null;
+        string ini = Path.Combine(root, launcher, "UserData", "Config", "Config.ini");
+        if (File.Exists(ini))
+        {
+            bool section = false;
+            foreach (string raw in File.ReadLines(ini))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith('[')) section = line.Equals("[MulClient]", StringComparison.OrdinalIgnoreCase);
+                int split = line.IndexOf('=');
+                if (section && split > 0 && line[..split].Trim().Equals("Category", StringComparison.OrdinalIgnoreCase)
+                    && line[(split + 1)..].Trim() is { Length: > 0 } id)
+                    return id;
+            }
+        }
+        string marker = Path.Combine(root, ".collapse_nte_config");
+        if (!File.Exists(marker)) return null;
+        string[] lines = File.ReadAllLines(marker);
+        if (lines.Any(l => l.StartsWith("AppId=") && l != "AppId=" + appId)) return null;
+        return lines.FirstOrDefault(l => l.StartsWith("ResourceProfile=", StringComparison.Ordinal))?["ResourceProfile=".Length..].Trim();
+    }
+
+    internal static bool ValidResourceProfile(string id) =>
+        id.Length is > 0 and <= 128 && !id.EndsWith('.') &&
+        id.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');
+
+    internal string InstalledSdkPath(string root)
+    {
+        string launcher = Path.Combine(root, LauncherDirectory);
+        string? id = ReadResourceProfile(root, LauncherDirectory, AppId);
+        if (id != null && ValidResourceProfile(id))
+        {
+            string scoped = Path.Combine(launcher, "UserData", "Patcher", id, "PatcherSDK");
+            if (File.Exists(Path.Combine(scoped, "config.xml")) && File.Exists(Path.Combine(scoped, "ResList.xml")))
+                return scoped;
+        }
+        return Path.Combine(launcher, "UserData", "Patcher", "PatcherSDK");
+    }
+
     internal static bool IsSupportedAppId(string appId) => appId is CnAppId or GlobalAppId or TaiwanAppId;
 }

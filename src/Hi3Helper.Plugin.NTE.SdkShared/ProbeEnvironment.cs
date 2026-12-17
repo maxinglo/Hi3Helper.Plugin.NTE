@@ -77,7 +77,7 @@ internal sealed class ProbeEnvironment : IDisposable
             ];
         string configuration = File.ReadAllText(Path.Combine(launcher, "Config/Config.ini"));
         appId = applicationId ?? Regex.Match(configuration, @"(?m)^OneAppId=(\d+)\s*$").Groups[1].Value;
-        string patcherPath = Path.Combine(launcher, NteRegionDefinition.PatcherSdkRelativePath, "config.xml");
+        string patcherPath = Path.Combine(definition.InstalledSdkPath(gameRoot), "config.xml");
         string patcher = File.Exists(patcherPath) ? File.ReadAllText(patcherPath) : "";
         if (appId != definition.AppId)
             throw new InvalidDataException("Official public application metadata is missing.");

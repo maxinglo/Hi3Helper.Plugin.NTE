@@ -14,18 +14,17 @@ internal partial class NteGameInstaller
 {
     internal async Task<NtePreloadPlan?> GetPreloadPlanAsync(CancellationToken token)
     {
-        if (_cachedResList == null && await InitAsync(token).ConfigureAwait(false) != 0)
-            throw new InvalidOperationException("Cannot resolve the official game release.");
+        await EnsureActiveManifestAsync(token).ConfigureAwait(false);
         NteGameManager manager = (NteGameManager)GameManager;
         manager.IsGameHasPreload(out bool available);
         if (!available || manager.PreloadRelease is not { } release) return null;
-        if (_preloadPlan is { } cached && cached.Version == release.Version && cached.BranchName == release.BranchName)
-            return cached;
 
         NtePatcherConfig config = new(release.BranchName, manager.AppId, manager.GameResBaseUrls);
         string xml = await config.ReadReleaseConfigAsync(_downloadHttpClient, token).ConfigureAwait(false);
         if (NteGameManager.ParseReleaseVersion(xml) != release.Version)
             throw new InvalidDataException("The preload configuration differs from the advertised version.");
+        if (_preloadPlan is { } cached && cached.Version == release.Version && cached.BranchName == release.BranchName &&
+            _preloadXml == xml) return cached;
         var archive = await DownloadManifestArchiveAsync(release.BranchName, release.Version.ToString(), token)
             .ConfigureAwait(false);
         NtePatchList.ValidateHash(archive.Manifest,
@@ -35,8 +34,9 @@ internal partial class NteGameInstaller
             NteOfficialPatcherState.SelectInstalledBaseVersions(archive.Manifest, root, manager.Region, xml));
         if (manifest.Version != release.Version.ToString())
             throw new InvalidDataException("The preload manifest differs from the advertised version.");
-        return _preloadPlan = new(release.BranchName, release.Version, manifest,
-            NtePatchList.Parse(archive.Patches, xml));
+        var patches = NtePatchList.Parse(archive.Patches, xml);
+        _preloadXml = xml;
+        return _preloadPlan = new(release.BranchName, release.Version, manifest, patches);
     }
 
     private async Task<long> GetPreloadSizeAsync(bool downloaded, CancellationToken token)

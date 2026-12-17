@@ -31,6 +31,9 @@ public sealed record NteRegionConfig(
     public bool IsOverseas => IsGlobal || IsTaiwan;
     public string LauncherPageUrl { get; init; } = NteConfigProvider.LauncherHtmlUrl;
     public string StorageName => IsGlobal ? "Global" : IsTaiwan ? "Taiwan" : "";
-    public string SdkDirectory => LauncherDirectoryName + "/" + NteRegionDefinition.PatcherSdkRelativePath;
+    internal string? ResourceDirectory { get; init; }
+    public string SdkDirectory => ResourceDirectory == null
+        ? LauncherDirectoryName + "/" + NteRegionDefinition.PatcherSdkRelativePath
+        : LauncherDirectoryName + "/UserData/Patcher/" + ResourceDirectory + "/PatcherSDK";
 }
 
