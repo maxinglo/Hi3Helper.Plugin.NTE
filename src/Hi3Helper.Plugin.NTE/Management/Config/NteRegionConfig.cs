@@ -33,11 +33,23 @@ public sealed record NteRegionConfig(
     public bool IsOverseas => IsGlobal || IsTaiwan;
     public string LauncherPageUrl { get; init; } = NteConfigProvider.LauncherHtmlUrl;
     public string StorageName => HostRegion == NteHostRegion.CN ? "" : HostRegion.ToString();
-    public string SdkDirectory => LauncherDirectoryName + "/" + NteRegionDefinition.PatcherSdkRelativePath;
+    internal string? ResourceDirectory { get; init; }
+    private string SdkRelative => ResourceDirectory == null ? NteRegionDefinition.PatcherSdkRelativePath
+        : "UserData/Patcher/" + ResourceDirectory + "/PatcherSDK";
+    public string SdkDirectory => LauncherDirectoryName + "/" + SdkRelative;
 
-    internal string LauncherDirectoryFor(string root) => NteRegionDefinition.From(HostRegion).LauncherDirectoryFor(root);
+    private bool FixedLayout { get; init; }
+    internal string LauncherDirectoryFor(string root) => FixedLayout ? LauncherDirectoryName :
+        NteRegionDefinition.From(HostRegion).LauncherDirectoryFor(root);
 
-    internal string SdkDirectoryFor(string root) => LauncherDirectoryFor(root) + "/" + NteRegionDefinition.PatcherSdkRelativePath;
+    internal NteRegionConfig ProfileLayout(string root)
+    {
+        if (FixedLayout) return this;
+        string directory = NteRegionDefinition.From(HostRegion).ProfileLauncherDirectory(root);
+        return this with { LauncherDirectoryName = directory, FixedLayout = true };
+    }
+
+    internal string SdkDirectoryFor(string root) => LauncherDirectoryFor(root) + "/" + SdkRelative;
 
     internal IEnumerable<string> PatcherDirectoriesFor(string root)
     {
@@ -51,7 +63,7 @@ public sealed record NteRegionConfig(
 
         foreach (string launcher in NteRegionDefinition.MainlandLauncherDirectories)
         {
-            string sdk = launcher + "/" + NteRegionDefinition.PatcherSdkRelativePath;
+            string sdk = launcher + "/" + SdkRelative;
             if (sdk != active) yield return sdk;
         }
     }

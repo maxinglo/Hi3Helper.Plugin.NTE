@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using System;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Runtime.InteropServices.Marshalling;
 using System.Text;
@@ -20,10 +21,38 @@ namespace Hi3Helper.Plugin.NTE.Management.Game;
 [GeneratedComClass]
 internal partial class NteGameManager : GameManagerBase
 {
-    internal NteRegionConfig Region { get; }
+    private readonly NteRegionConfig _baseRegion;
+    internal NteRegionConfig Region { get; private set; }
+    internal NteRegionConfig BaseRegion => _baseRegion;
+    internal NteResourceCatalog? ResourceCatalog { get; private set; }
+    internal NteResourceProfile? ActiveProfile { get; private set; }
+    private string? _requestedProfile;
+    private string? _resolvedPath;
+    internal sealed record ReleaseIdentity(string? Root, string? Profile, string Sdk, string Branch, string Xml, string? Rules);
+    internal ReleaseIdentity? CurrentRelease => ReleaseConfigXml == null || ApiGameVersion == GameVersion.Empty ||
+        CurrentGameInstallPath != _resolvedPath ? null :
+        new(_resolvedPath, ActiveProfile?.Id, Region.SdkDirectory, BranchName, ReleaseConfigXml, ResourceCatalog?.RulesChecksum);
+
+    internal async Task<NteResourceCatalog> RefreshCatalogAsync(CancellationToken token)
+        => ResourceCatalog = await NtePatcherConfig.DiscoverCatalogAsync(ApiResponseHttpClient, token,
+            _baseRegion, ResourceCatalog).ConfigureAwait(false);
+
+    internal async Task SelectInstallProfileAsync(string id, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("Missing resource profile.", nameof(id));
+        if (IsInstalled || NteResourceCatalog.ReadBranch(CurrentGameInstallPath, _baseRegion) != null ||
+            NteResourceCatalog.ReadSelection(CurrentGameInstallPath, _baseRegion) != null)
+            throw new InvalidOperationException("Cannot change the profile of an installed game in place.");
+        var catalog = await RefreshCatalogAsync(token).ConfigureAwait(false);
+        _requestedProfile = catalog.Resolve(id, null)?.Id ?? throw new InvalidDataException("No resource profiles.");
+        ApiGameVersion = GameVersion.Empty;
+        PreloadRelease = null;
+        ApiPreloadGameVersion = GameVersion.Empty;
+    }
+
     internal NteGameManager(HttpClient? httpClient = null, NteRegionConfig? region = null)
     {
-        Region = region ?? NteConfigProvider.CN;
+        _baseRegion = Region = region ?? NteConfigProvider.CN;
         GameResBaseUrls = Region.ResourceUrls;
         BranchName = Region.DefaultBranch;
         AppId = Region.AppId;
@@ -137,12 +166,29 @@ internal partial class NteGameManager : GameManagerBase
         string? normalized = string.IsNullOrWhiteSpace(gamePath) ? null : Path.GetFullPath(gamePath);
         if (!string.Equals(_lastSelectedPath, normalized, StringComparison.OrdinalIgnoreCase))
         {
+            if (_lastSelectedPath != null) _requestedProfile = null;
+            _resolvedPath = null;
+            ReleaseConfigXml = null;
+            ActiveProfile = null;
+            Region = _baseRegion;
             CurrentGameVersion = GameVersion.Empty;
             _launcherOnlyVersion = null;
         }
         CurrentGameInstallPath = normalized;
         _lastSelectedPath = normalized;
         AcceptCurrentGamePath();
+    }
+
+    internal void ReloadProfile()
+    {
+        ActiveProfile = null;
+        Region = _baseRegion;
+        _requestedProfile = null;
+        _resolvedPath = null;
+        ReleaseConfigXml = null;
+        PreloadRelease = null;
+        ApiGameVersion = ApiPreloadGameVersion = GameVersion.Empty;
+        LoadConfig();
     }
 
     public override void LoadConfig()
@@ -216,14 +262,20 @@ internal partial class NteGameManager : GameManagerBase
 
         try
         {
-            if (NteSharedInstallation.HasPendingSwitch(CurrentGameInstallPath)) return;
+            if (NteSharedInstallation.HasPendingSwitch(CurrentGameInstallPath) ||
+                File.Exists(Path.Combine(CurrentGameInstallPath, NteProfileStorage.Journal))) return;
             if (NteSharedInstallation.Load(CurrentGameInstallPath) is { } shared && shared.ActiveAppId != Region.AppId) return;
             string configPath = Path.Combine(CurrentGameInstallPath, ".collapse_nte_config");
+            string? savedProfile = ActiveProfile?.Id ?? NteResourceCatalog.ReadSelection(CurrentGameInstallPath, Region);
+            if (savedProfile != null && !Nte.Login.NteRegionDefinition.ValidResourceProfile(savedProfile))
+                throw new InvalidDataException("Invalid resource profile marker.");
             string identity = !Region.IsOverseas && NteRegionDefinition.IsStockBilibili(CurrentGameInstallPath)
                 ? $"AppId={Region.AppId}\nRegion={NteHostRegion.Bilibili}\n" :
                 Region.IsOverseas ? $"AppId={Region.AppId}\n" : "";
-            NteSharedInstallation.WriteAtomic(configPath, Encoding.UTF8.GetBytes($"GameVersion={CurrentGameVersion}\n" + identity));
+            NteSharedInstallation.WriteAtomic(configPath, Encoding.UTF8.GetBytes($"GameVersion={CurrentGameVersion}\n" + identity +
+                (savedProfile == null ? "" : $"ResourceProfile={savedProfile}\n")));
 
+            _requestedProfile = null;
             SharedStatic.InstanceLogger.LogInformation(
                 "[NteCNGameManager::SaveConfig] Saved config: Version={V}",
                 CurrentGameVersion);
@@ -283,16 +335,47 @@ internal partial class NteGameManager : GameManagerBase
     /// </summary>
     internal async Task<int> InitAsyncInner(bool forceRefresh, CancellationToken token)
     {
-        if (!forceRefresh && ApiGameVersion != GameVersion.Empty)
-            return 0;
-
-        PreloadRelease = null;
-        ApiPreloadGameVersion = GameVersion.Empty;
         try
         {
-            NtePatcherConfig patcher = await NtePatcherConfig.DiscoverAsync(ApiResponseHttpClient, token, Region).ConfigureAwait(false);
+            string? root = CurrentGameInstallPath;
+            string? selected = NteResourceCatalog.ReadSelection(root, _baseRegion);
+            if (!forceRefresh && CurrentRelease != null &&
+                string.Equals(selected ?? ActiveProfile?.Id, ActiveProfile?.Id, StringComparison.OrdinalIgnoreCase))
+                return 0;
+
+            PreloadRelease = null;
+            ApiPreloadGameVersion = GameVersion.Empty;
+            var catalog = await RefreshCatalogAsync(token).ConfigureAwait(false);
+            string? branch = NteResourceCatalog.ReadBranch(root, _baseRegion);
+            if (selected == null && _requestedProfile == null && root == _resolvedPath &&
+                (branch == null || branch == BranchName))
+                selected = ActiveProfile?.Id;
+            if (selected != null) _requestedProfile = null;
+            if (branch != null && selected == null && _requestedProfile != null)
+                throw new InvalidOperationException("The destination already contains a game installation.");
+            var profile = catalog.Resolve(selected ?? _requestedProfile, branch);
+            NtePatcherConfig patcher = profile?.Patcher ?? catalog.Default;
+            NteRegionConfig active = _baseRegion;
+            if (profile != null)
+            {
+                var scoped = (string.IsNullOrEmpty(root) ? _baseRegion : _baseRegion.ProfileLayout(root)) with { ResourceDirectory = profile.Id };
+                bool installed = !string.IsNullOrEmpty(root) && File.Exists(Path.Combine(root, scoped.SdkDirectory, "config.xml"))
+                    && File.Exists(Path.Combine(root, scoped.SdkDirectory, "ResList.xml"));
+                if (installed || (!profile.PreviousGame && branch == null && patcher.BranchName != catalog.Default.BranchName))
+                    active = scoped;
+                else if (branch != null && branch != patcher.BranchName &&
+                    catalog.Profiles.Any(p => p.Id != profile.Id && p.Patcher.BranchName == branch))
+                    throw new InvalidDataException("The selected profile does not match the installed resource branch.");
+            }
             string xml = await patcher.ReadReleaseConfigAsync(ApiResponseHttpClient, token).ConfigureAwait(false);
             GameVersion version = ParseReleaseVersion(xml);
+            if (root != CurrentGameInstallPath) throw new InvalidOperationException("Game path changed during discovery.");
+            bool reload = Region != active || _resolvedPath != root || ActiveProfile?.Id != profile?.Id;
+            Region = active;
+            ActiveProfile = profile;
+            _resolvedPath = root;
+            if (reload && !string.IsNullOrEmpty(root) && profile != null) LoadConfig();
+            if (root != CurrentGameInstallPath) throw new InvalidOperationException("Incompatible game directory.");
             GameResBaseUrls = patcher.ResourceUrls;
             BranchName = patcher.BranchName;
             AppId = patcher.AppId;
@@ -308,6 +391,7 @@ internal partial class NteGameManager : GameManagerBase
         {
             PreloadRelease = null;
             ApiPreloadGameVersion = GameVersion.Empty;
+            ApiGameVersion = GameVersion.Empty;
             SharedStatic.InstanceLogger.LogError(ex, "[NteCNGameManager::InitAsyncInner] Cannot resolve the active official game release");
             return -1;
         }

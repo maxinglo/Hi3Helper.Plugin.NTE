@@ -14,29 +14,30 @@ internal partial class NteGameInstaller
 {
     internal async Task<NtePreloadPlan?> GetPreloadPlanAsync(CancellationToken token)
     {
-        if (_cachedResList == null && await InitAsync(token).ConfigureAwait(false) != 0)
-            throw new InvalidOperationException("Cannot resolve the official game release.");
+        await EnsureActiveManifestAsync(token).ConfigureAwait(false);
         NteGameManager manager = (NteGameManager)GameManager;
         manager.IsGameHasPreload(out bool available);
         if (!available || manager.PreloadRelease is not { } release) return null;
-        if (_preloadPlan is { } cached && cached.Version == release.Version && cached.BranchName == release.BranchName)
-            return cached;
 
         NtePatcherConfig config = new(release.BranchName, manager.AppId, manager.GameResBaseUrls);
         string xml = await config.ReadReleaseConfigAsync(_downloadHttpClient, token).ConfigureAwait(false);
         if (NteGameManager.ParseReleaseVersion(xml) != release.Version)
             throw new InvalidDataException("The preload configuration differs from the advertised version.");
+        if (_preloadPlan is { } cached && cached.Version == release.Version && cached.BranchName == release.BranchName &&
+            _preloadXml == xml) return cached;
         var archive = await DownloadManifestArchiveAsync(release.BranchName, release.Version.ToString(), token)
             .ConfigureAwait(false);
         NtePatchList.ValidateHash(archive.Manifest,
             NteOfficialPatcherState.ParseXml(xml).SelectSingleNode("config/Extra/listHash")?.InnerText);
         GameManager.GetGamePath(out string? root);
         NteResListParser manifest = NteResListParser.Parse(
-            NteOfficialPatcherState.SelectInstalledBaseVersions(archive.Manifest, root, manager.Region, xml));
+            NteOfficialPatcherState.SelectInstalledBaseVersions(archive.Manifest, root, manager.Region, xml,
+                exclusions: manager.ResourceCatalog?.Exclusions));
         if (manifest.Version != release.Version.ToString())
             throw new InvalidDataException("The preload manifest differs from the advertised version.");
-        return _preloadPlan = new(release.BranchName, release.Version, manifest,
-            NtePatchList.Parse(archive.Patches, xml));
+        var patches = NtePatchList.Parse(archive.Patches, xml);
+        _preloadXml = xml;
+        return _preloadPlan = new(release.BranchName, release.Version, manifest, patches);
     }
 
     private async Task<long> GetPreloadSizeAsync(bool downloaded, CancellationToken token)
@@ -143,7 +144,7 @@ internal partial class NteGameInstaller
         SharedStatic.InstanceLogger.LogInformation(
             "[NTE Update Plan] Comparing {Files} entries using manifest identities and file sizes.",
             targets.Count);
-        NteUpdateContext context = new(gameRoot, appId);
+        NteUpdateContext context = new(_profileSource?.Root ?? gameRoot, appId, _profileSource != null);
         Dictionary<string, DownloadTask> previous = _installedResList == null
             ? []
             : BuildDownloadTasks(_installedResList, gameRoot, token)
@@ -192,7 +193,28 @@ internal partial class NteGameInstaller
                 (md5, size) => installed.Exists && installed.Length == size &&
                                string.Equals(appliedMd5 ?? old?.ExpectedMd5, md5, StringComparison.OrdinalIgnoreCase));
             if (route != null && route.NetworkBytes >= fullRemaining && route.Steps.Count != 0) route = null;
-            NteUpdateOperation operation = new(target, context, route);
+            string? source = null;
+            if (_profileSource != null && !installed.Exists)
+            {
+                string relative = Path.GetRelativePath(gameRoot, target.OutputPath).Replace('\\', '/');
+                if (_profileSource.Files.TryGetValue(relative, out var existing))
+                {
+                    string original = NteSharedInstallation.ManagedPath(_profileSource.Root, relative);
+                    if (File.Exists(original) && new FileInfo(original).Length == existing.Size)
+                    {
+                        var candidate = _releasePatches.FindRoute(target, null, (_, _) => false,
+                            r => context.Remaining(r, token), (hash, size) => size == existing.Size &&
+                                hash.Equals(existing.Md5, StringComparison.OrdinalIgnoreCase));
+                        if (candidate != null && (candidate.Steps.Count == 0 || candidate.NetworkBytes < fullRemaining)
+                            && (route == null || candidate.NetworkBytes < route.NetworkBytes))
+                        {
+                            source = original;
+                            route = candidate;
+                        }
+                    }
+                }
+            }
+            NteUpdateOperation operation = new(target, context, route, source);
             operations.Add(operation);
             result.Add(operation.AsTask());
         }
