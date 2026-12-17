@@ -79,20 +79,45 @@ jobs:
       - name: Publish, verify native ABI and package
         shell: pwsh
         run: ./scripts/Publish.ps1 -Profile $env:PUBLISH_PROFILE -Version $env:RELEASE_VERSION -Package
+      - name: Prepare release tag and package name
+        id: package
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_VERSION
+          $source = "artifacts/packages/NTE_${version}_${env:PUBLISH_PROFILE}.zip"
+          if ($env:GITHUB_REF -ceq 'refs/heads/preview') {
+            # 同一版本的 Preview 依次追加构建序号，保留旧标签和安装包。
+            $prefix = "v$version-preview."
+            $tags = git tag --list "$prefix*"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not list preview tags.' }
+            $last = 0L
+            foreach ($tag in $tags) {
+              $number = $tag.Substring($prefix.Length)
+              if ($number -cmatch '\A[0-9]+\z') {
+                $last = [Math]::Max($last, [long]$number)
+              }
+            }
+            $version = "$version-preview.$($last + 1)"
+          }
+          $path = "artifacts/packages/NTE_${version}_${env:PUBLISH_PROFILE}.zip"
+          if ($path -cne $source) { Move-Item -LiteralPath $source -Destination $path }
+          "tag=v$version" >> $env:GITHUB_OUTPUT
+          "path=$path" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: artifacts/packages/NTE_${{ inputs.version }}_${{ inputs.publish_profile }}.zip
+          path: ${{ steps.package.outputs.path }}
           archive: false
           if-no-files-found: error
       - name: Publish the GitHub Release
         shell: pwsh
         env:
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+          RELEASE_PACKAGE: ${{ steps.package.outputs.path }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "v$env:RELEASE_VERSION"
+          $tag = $env:RELEASE_TAG
           $releaseFlag = '--latest'
           if ($env:GITHUB_REF -ceq 'refs/heads/preview') {
-            $tag += '-preview'
             $releaseFlag = '--prerelease'
           }
           git show-ref --verify --quiet "refs/tags/$tag"
@@ -104,9 +129,7 @@ jobs:
           } elseif ($LASTEXITCODE -ne 1) {
             throw 'Could not check the existing Git tag.'
           }
-          $packageName = "NTE_${env:RELEASE_VERSION}_${env:PUBLISH_PROFILE}"
-          $package = "artifacts/packages/$packageName.zip"
-          gh release create $tag $package --target $env:GITHUB_SHA --title "NTE Plugin $tag" --generate-notes $releaseFlag
+          gh release create $tag $env:RELEASE_PACKAGE --target $env:GITHUB_SHA --title "NTE Plugin $tag" --generate-notes $releaseFlag
           if ($LASTEXITCODE -ne 0) { throw 'GitHub Release publication failed.' }
 
   update-feed:
